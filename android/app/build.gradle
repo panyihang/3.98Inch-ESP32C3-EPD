@@ -1,0 +1,40 @@
+plugins {
+    id 'com.android.application' version '8.9.1'
+}
+
+android {
+    namespace 'com.epd.calendar'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.epd.calendar'
+        minSdk 28
+        targetSdk 35
+        versionCode 10
+        versionName '1.0.9'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+def coreChecks = tasks.register('compileCoreChecks', JavaCompile) {
+    source = files(
+        'src/main/java/com/epd/calendar/Protocol.java',
+        'src/main/java/com/epd/calendar/PhotoCodec.java',
+        'src/main/java/com/epd/calendar/R39Photo.java',
+        'src/main/java/com/epd/calendar/PhotoTransfer.java',
+        'src/testCore/java/com/epd/calendar/CoreChecks.java'
+    )
+    classpath = files()
+    destinationDirectory = layout.buildDirectory.dir('classes/coreChecks')
+    options.encoding = 'UTF-8'
+    options.release = 17
+}
+
+tasks.register('verifyCore', JavaExec) {
+    classpath = files(coreChecks.flatMap { it.destinationDirectory })
+    mainClass = 'com.epd.calendar.CoreChecks'
+}

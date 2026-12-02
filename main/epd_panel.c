@@ -11,6 +11,7 @@
  * SPDX-License-Identifier: Unlicense OR CC0-1.0
  */
 #include "epd_panel.h"
+#include "display/clock_waveform.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +37,7 @@ esp_err_t epd_write_line(int y, const uint8_t *line192);
 #define CMD_DTM        0x10u /* data start transmission  */
 #define CMD_DSP        0x11u /* data stop: reports Data_flag */
 #define CMD_DRF        0x12u /* display refresh          */
+#define CMD_LUT        0x20u /* update driving waveform  */
 #define CMD_PLL        0x30u /* PLL control              */
 #define CMD_VCOM       0x50u /* VCOM / data interval     */
 #define CMD_TCON       0x60u /* TCON setting             */
@@ -61,11 +63,13 @@ static bool s_bus_ready;
 /* The framebuffer is now a fixed 16-row strip (16 x 192 = 3072 bytes). Only
  * the currently active strip is drawn into; primitives clip to it in native
  * coordinates. No 106 KiB allocation is needed. */
-#define EPD_STRIP_ROWS 16u
 static uint8_t s_strip[EPD_STRIP_ROWS][EPD_BYTES_PER_LINE];
 static int s_strip_y0;             /* current active strip's first row (native y), -1 = none */
 static bool s_strip_active;
 static epd_diag_t s_diag;
+static bool s_clock_profile_loaded;
+static bool s_custom_registers;
+static uint8_t s_custom_lut[CLOCK_WAVEFORM_BYTES];
 
 static inline uint8_t *strip_row_ptr(int r)
 {
@@ -276,9 +280,9 @@ esp_err_t epd_data_stop(bool *data_flag)
 }
 
 /* One padded physical row, produced on demand so no 120 KB buffer is needed. */
-static void strip_phys_line(int r, uint8_t *out)
+static void strip_phys_line(int r, uint8_t *out, uint8_t padding)
 {
-    memset(out, 0x55, EPD_PHYS_BYTES_PER_LINE); /* white */
+    memset(out, padding, EPD_PHYS_BYTES_PER_LINE);
     memcpy(out + EPD_PHYS_X_OFFSET / 4, s_strip[r], EPD_BYTES_PER_LINE);
 }
 
@@ -600,6 +604,8 @@ esp_err_t epd_bus_init(void)
 
 esp_err_t epd_init(void)
 {
+    s_clock_profile_loaded = false;
+    s_custom_registers = true; /* A failed reset/init must be retried. */
     if (!s_bus_ready) {
         esp_err_t err = epd_bus_init();
         if (err != ESP_OK) {
@@ -642,6 +648,7 @@ esp_err_t epd_init(void)
             stage_fail(EPD_STAGE_REGISTERS, e2, "variant B TRES");
             return e2;
         }
+        s_custom_registers = false;
         s_diag.last_stage = EPD_STAGE_IDLE;
         s_diag.last_err = ESP_OK;
         ESP_LOGI(TAG, "panel registers programmed (variant B)");
@@ -713,6 +720,7 @@ esp_err_t epd_init(void)
     ESP_LOGI(TAG, "panel registers programmed (controller %dx%d, image %dx%d, %d byte frame)",
              EPD_PHYS_WIDTH, EPD_PHYS_HEIGHT, EPD_WIDTH, EPD_HEIGHT,
              EPD_PHYS_FRAME_BYTES);
+    s_custom_registers = false;
     return ESP_OK;
 }
 
@@ -739,6 +747,8 @@ void epd_strip_begin(int y0)
 }
 
 bool epd_strip_active(void) { return s_strip_active; }
+
+uint8_t *epd_strip_pixels(void) { return (uint8_t *)&s_strip; }
 
 void epd_strip_copy(const uint8_t *src, size_t src_stride, int rows)
 {
@@ -922,18 +932,169 @@ static esp_err_t epd_set_full_window(void)
     return cmd_with_data(CMD_PTL, win, sizeof(win));
 }
 
+/* Same custom PSR and power settings as the reference waveform project. */
+static esp_err_t epd_custom_registers(uint8_t pll)
+{
+    s_custom_registers = true;
+    const uint8_t psr[] = {0x4b, 0xf9};
+    const uint8_t power[] = {0x3f, 0x00, 0x14, 0x00, 0x50, 0x14};
+    esp_err_t err = cmd_with_data(CMD_PSR, psr, sizeof(psr));
+    if (err == ESP_OK) err = cmd_with_data(CMD_PWR, power, sizeof(power));
+    if (err == ESP_OK) err = cmd_with_data(CMD_PLL, &pll, 1);
+    return err;
+}
+
+static esp_err_t epd_clock_profile_install(void)
+{
+    if (s_clock_profile_loaded) return ESP_OK;
+    esp_err_t err = epd_custom_registers(7);
+    if (err != ESP_OK) return err;
+    /* The full panel RAM remains intact while this experimental LUT updates
+     * just the clock ROI. */
+    if (!clock_waveform_build_r27(s_custom_lut, sizeof(s_custom_lut))) return ESP_ERR_INVALID_STATE;
+    err = cmd_with_data(CMD_LUT, s_custom_lut, sizeof(s_custom_lut));
+    if (err == ESP_OK) s_clock_profile_loaded = true;
+    return err;
+}
+
+static esp_err_t epd_wait_drive(void)
+{
+    /* Wait for the BUSY falling edge as well. The controller can briefly
+     * report READY after accepting DRF, before it starts driving the panel. */
+    const int64_t issued = esp_timer_get_time();
+    while (epd_busy_level() == EPD_BUSY_READY_LEVEL) {
+        const int64_t waited = esp_timer_get_time() - issued;
+        if (waited >= 2000000) return ESP_ERR_TIMEOUT;
+        if (waited < 10000) esp_rom_delay_us(50);
+        else vTaskDelay(1);
+    }
+    return epd_wait_busy(EPD_BUSY_TIMEOUT_MS);
+}
+
+static esp_err_t epd_checked_refresh(unsigned scans, unsigned period_us)
+{
+    const uint8_t zero = 0;
+    esp_err_t err = cmd_with_data(CMD_DRF, &zero, 1);
+    if (err != ESP_OK) return err;
+    err = epd_wait_drive();
+    if (err != ESP_OK) return err;
+    const int64_t elapsed = s_diag.last_busy_wait_us;
+    const int64_t expected = (int64_t)scans * period_us;
+    /* Polling has one tick of jitter, especially on the one-scan recipes. */
+    if (scans && (elapsed + 12000 < expected * 8 / 10 ||
+                  elapsed > expected * 12 / 10 + 17000)) {
+        ESP_LOGE(TAG, "custom waveform BUSY mismatch: observed=%lld expected=%lld us", elapsed, expected);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    ++s_diag.refresh_count;
+    return ESP_OK;
+}
+
+static esp_err_t epd_set_visible_window(const display_rect_t *rect)
+{
+    if (!rect || rect->x < 0 || rect->y < 0 || rect->width <= 0 ||
+        rect->height <= 0 || (rect->x & 3) || (rect->width & 3) ||
+        rect->x > EPD_WIDTH - rect->width || rect->y > EPD_HEIGHT - rect->height) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    /* PSR=4BF9 uses the same mirrored PTL addressing as the lab ROI driver. */
+    const uint16_t x0 = (uint16_t)(EPD_PHYS_WIDTH - EPD_PHYS_X_OFFSET - rect->x - rect->width);
+    const uint16_t x1 = (uint16_t)(x0 + rect->width - 1);
+    const uint16_t y1 = (uint16_t)(rect->y + rect->height - 1);
+    const uint8_t window[9] = {
+        x0 >> 8, x0, x1 >> 8, x1, rect->y >> 8, rect->y, y1 >> 8, y1, 1
+    };
+    return cmd_with_data(CMD_PTL, window, sizeof(window));
+}
+
+static esp_err_t epd_update_bw_region(const display_rect_t *rect,
+                                      epd_bw_region_row_fn render_row,
+                                      void *ctx)
+{
+    esp_err_t err = epd_set_visible_window(rect);
+    if (err == ESP_OK) err = write_cmd(CMD_DTM);
+    if (err != ESP_OK) return err;
+
+    uint8_t line[EPD_WIDTH / 4];
+    err = spi_device_acquire_bus(s_spi, portMAX_DELAY);
+    if (err != ESP_OK) return err;
+    gpio_set_level(PIN_EPD_DC, 1);
+    for (int row = 0; row < rect->height; ++row) {
+        err = render_row(ctx, rect->y + row, line);
+        if (err != ESP_OK) break;
+        spi_transaction_t transaction = {
+            .length = (size_t)rect->width / 4u * 8u,
+            .tx_buffer = line,
+            .flags = row + 1 < rect->height ? SPI_TRANS_CS_KEEP_ACTIVE : 0,
+        };
+        err = spi_device_polling_transmit(s_spi, &transaction);
+        if (err != ESP_OK) break;
+    }
+    spi_device_release_bus(s_spi);
+    if (err != ESP_OK) return err;
+    /* Refresh the same ROI. Never let the normal full-screen path widen it. */
+    err = epd_set_visible_window(rect);
+    return err == ESP_OK ? epd_checked_refresh(18, 8401) : err;
+}
+
+static esp_err_t epd_finish_powered(esp_err_t result)
+{
+    /* Normal completion and cancellation reach here with BUSY released.
+     * On a controller timeout, leave recovery to the next full init. */
+    if (epd_busy_level() == EPD_BUSY_READY_LEVEL) {
+        const esp_err_t off = epd_power_off();
+        if (off != ESP_OK && (result == ESP_OK || result == ESP_ERR_NOT_FINISHED)) {
+            result = off;
+        }
+    }
+    if (result != ESP_OK) s_custom_registers = true;
+    return result;
+}
+
+esp_err_t epd_partial_bw_update(const display_rect_t *visible_rect,
+                                epd_bw_region_row_fn render_row, void *ctx)
+{
+    if (!s_psr_normal || !s_physical_frame || s_init_variant || s_clock_hz > 20000000) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!visible_rect || !render_row || !s_bus_ready ||
+        (visible_rect->x & 3) || (visible_rect->width & 3) ||
+        visible_rect->x < 0 || visible_rect->y < 0 || visible_rect->width <= 0 ||
+        visible_rect->height <= 0 || visible_rect->width > EPD_WIDTH ||
+        visible_rect->height > EPD_HEIGHT ||
+        visible_rect->x > EPD_WIDTH - visible_rect->width ||
+        visible_rect->y > EPD_HEIGHT - visible_rect->height) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_err_t err = epd_clock_profile_install();
+    if (err != ESP_OK) {
+        s_clock_profile_loaded = false;
+        return err;
+    }
+
+    err = epd_power_on();
+    for (unsigned pass = 0; pass < 2 && err == ESP_OK; ++pass) {
+        err = epd_update_bw_region(visible_rect, render_row, ctx);
+    }
+    err = epd_finish_powered(err);
+    if (err != ESP_OK) {
+        s_clock_profile_loaded = false;
+        stage_fail(EPD_STAGE_REFRESH, err, "experimental calendar partial refresh");
+    }
+    return err;
+}
+
 /*
  * Transmit the controller-sized 800x600 frame as 16-row strips. The render
  * callback fills the active strip in native coordinates before each group of
  * physical rows is streamed. Reuses the proven "one bus acquisition + row-
  * continuous SPI" mechanism from the old full-frame writer.
  */
-typedef esp_err_t (*epd_strip_render_fn)(void *ctx, int y0);
-
-esp_err_t epd_write_strips(epd_strip_render_fn render, void *ctx)
+static esp_err_t epd_write_strips_padded(epd_strip_render_fn render, void *ctx, uint8_t padding)
 {
     if (!s_bus_ready) return ESP_ERR_INVALID_STATE;
     s_diag.last_stage = EPD_STAGE_DATA;
+    const int64_t started_us = esp_timer_get_time();
 
     esp_err_t err = epd_set_full_window();
     if (err != ESP_OK) { stage_fail(EPD_STAGE_DATA, err, "set full window"); return err; }
@@ -953,7 +1114,7 @@ esp_err_t epd_write_strips(epd_strip_render_fn render, void *ctx)
             if (err != ESP_OK) break;
         }
         for (int r = 0; r < (int)EPD_STRIP_ROWS; ++r) {
-            strip_phys_line(r, line);
+            strip_phys_line(r, line, padding);
             spi_transaction_t t = {
                 .length = EPD_PHYS_BYTES_PER_LINE * 8,
                 .tx_buffer = line,
@@ -968,7 +1129,7 @@ esp_err_t epd_write_strips(epd_strip_render_fn render, void *ctx)
     }
     /* 补足图像区之后的物理行（552..599）为白色，凑满 600 行控制器帧。 */
     while (err == ESP_OK && py < EPD_PHYS_HEIGHT) {
-        memset(line, 0x55, EPD_PHYS_BYTES_PER_LINE);
+        memset(line, padding, EPD_PHYS_BYTES_PER_LINE);
         spi_transaction_t t = {
             .length = EPD_PHYS_BYTES_PER_LINE * 8,
             .tx_buffer = line,
@@ -984,9 +1145,15 @@ esp_err_t epd_write_strips(epd_strip_render_fn render, void *ctx)
     s_diag.bytes_sent += EPD_PHYS_FRAME_BYTES;
     s_diag.last_stage = EPD_STAGE_IDLE;
     s_diag.last_err = ESP_OK;
-    ESP_LOGI(TAG, "strip frame sent: %d rows, %u bytes total",
-             EPD_PHYS_HEIGHT, (unsigned)EPD_PHYS_FRAME_BYTES);
+    ESP_LOGD(TAG, "strip frame sent: %d rows, %u bytes total in %lld ms",
+             EPD_PHYS_HEIGHT, (unsigned)EPD_PHYS_FRAME_BYTES,
+             (esp_timer_get_time() - started_us) / 1000);
     return ESP_OK;
+}
+
+esp_err_t epd_write_strips(epd_strip_render_fn render, void *ctx)
+{
+    return epd_write_strips_padded(render, ctx, 0x55);
 }
 
 esp_err_t epd_write_line(int y, const uint8_t *line192)
@@ -1029,7 +1196,12 @@ esp_err_t epd_power_on(void)
     return ESP_OK;
 }
 
-esp_err_t epd_refresh(bool then_power_off)
+static bool should_cancel(epd_cancel_fn cancel)
+{
+    return cancel && cancel();
+}
+
+static esp_err_t epd_refresh_full(bool then_power_off, epd_cancel_fn cancel)
 {
     s_diag.last_stage = EPD_STAGE_REFRESH;
     /* The public JD79665 sequence reasserts the complete physical PTL before
@@ -1040,6 +1212,7 @@ esp_err_t epd_refresh(bool then_power_off)
         stage_fail(EPD_STAGE_REFRESH, err, "restore full physical window");
         return err;
     }
+    if (should_cancel(cancel)) return ESP_ERR_NOT_FINISHED;
     err = write_cmd(CMD_DRF);
     if (err != ESP_OK) {
         stage_fail(EPD_STAGE_REFRESH, err, "DRF");
@@ -1051,11 +1224,9 @@ esp_err_t epd_refresh(bool then_power_off)
         return err;
     }
     int64_t start = esp_timer_get_time();
-    err = epd_wait_busy(EPD_BUSY_TIMEOUT_MS);
+    err = epd_wait_drive();
     if (err != ESP_OK) {
-        stage_fail(EPD_STAGE_REFRESH, err, "BUSY never released after DRF");
-        ESP_LOGE(TAG, "a powered panel that never goes busy usually means "
-                      "the controller never saw valid SPI traffic");
+        stage_fail(EPD_STAGE_REFRESH, err, "DRF BUSY cycle did not complete");
         return err;
     }
     ESP_LOGI(TAG, "refresh complete in %lld ms",
@@ -1068,6 +1239,11 @@ esp_err_t epd_refresh(bool then_power_off)
     s_diag.last_stage = EPD_STAGE_IDLE;
     s_diag.last_err = ESP_OK;
     return ESP_OK;
+}
+
+esp_err_t epd_refresh(bool then_power_off)
+{
+    return epd_refresh_full(then_power_off, NULL);
 }
 
 esp_err_t epd_power_off(void)
@@ -1103,11 +1279,100 @@ esp_err_t epd_sleep(void)
     return write_data(0xA5);
 }
 
+esp_err_t epd_display_cancelable(epd_strip_render_fn render, void *ctx,
+                                 epd_cancel_fn cancel)
+{
+    if (should_cancel(cancel)) return ESP_ERR_NOT_FINISHED;
+    if (s_custom_registers) {
+        const esp_err_t reset = epd_init();
+        if (reset != ESP_OK) return reset;
+        s_clock_profile_loaded = false;
+    }
+    if (should_cancel(cancel)) return ESP_ERR_NOT_FINISHED;
+    esp_err_t err = epd_power_on();
+    if (err == ESP_OK && should_cancel(cancel)) err = ESP_ERR_NOT_FINISHED;
+    if (err == ESP_OK) err = epd_write_strips(render, ctx);
+    if (err == ESP_OK) err = epd_refresh_full(false, cancel);
+    return epd_finish_powered(err);
+}
+
 esp_err_t epd_display(epd_strip_render_fn render, void *ctx)
 {
-    esp_err_t err = epd_power_on();
+    return epd_display_cancelable(render, ctx, NULL);
+}
+
+typedef struct {
+    epd_color_strip_fn render;
+    void *ctx;
+    int recipe;
+} color_frame_t;
+
+static esp_err_t render_color_frame(void *ctx, int y)
+{
+    const color_frame_t *frame = ctx;
+    return frame->render(frame->ctx, y, frame->recipe);
+}
+
+static esp_err_t epd_r39_frame(epd_strip_render_fn render, void *ctx,
+                               uint8_t padding, unsigned scans, unsigned period,
+                               epd_cancel_fn cancel)
+{
+    if (should_cancel(cancel)) return ESP_ERR_NOT_FINISHED;
+    esp_err_t err = epd_write_strips_padded(render, ctx, padding);
+    if (err == ESP_OK) err = epd_set_full_window();
     if (err != ESP_OK) return err;
-    err = epd_write_strips(render, ctx);
+    if (should_cancel(cancel)) return ESP_ERR_NOT_FINISHED;
+    return epd_checked_refresh(scans, period);
+}
+
+esp_err_t epd_display_r39(epd_color_strip_fn render, void *ctx, epd_cancel_fn cancel)
+{
+    if (!render || !s_physical_frame || !s_psr_normal || s_init_variant || s_clock_hz > 20000000) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (should_cancel(cancel)) return ESP_ERR_NOT_FINISHED;
+    esp_err_t err = epd_init();
     if (err != ESP_OK) return err;
-    return epd_refresh(true);
+    if (should_cancel(cancel)) return ESP_ERR_NOT_FINISHED;
+    err = epd_power_on();
+    if (err == ESP_OK) err = epd_r39_frame(NULL, NULL, 0x55, 0, 0, cancel);
+    color_frame_t frame = {.render = render, .ctx = ctx, .recipe = -1};
+    if (err == ESP_OK) err = epd_r39_frame(render_color_frame, &frame, 0x55, 0, 0, cancel);
+    err = epd_finish_powered(err);
+    if (err != ESP_OK) return err;
+    if (should_cancel(cancel)) return ESP_ERR_NOT_FINISHED;
+    err = epd_custom_registers(2);
+    uint8_t previous_pll = 2;
+    unsigned complete = 0;
+    bool powered = false;
+    for (unsigned recipe = 1; recipe < 64 && err == ESP_OK; ++recipe) {
+        if ((recipe & 15) == 0) continue;
+        if (should_cancel(cancel)) {
+            err = ESP_ERR_NOT_FINISHED;
+            break;
+        }
+        uint8_t pll, scans;
+        if (!color_waveform_build_r39(s_custom_lut, sizeof(s_custom_lut), recipe, &pll, &scans)) {
+            err = ESP_ERR_INVALID_ARG;
+            break;
+        }
+        if (pll != previous_pll) {
+            err = cmd_with_data(CMD_PLL, &pll, 1);
+            if (err == ESP_OK) esp_rom_delay_us(1000);
+            previous_pll = pll;
+        }
+        if (err == ESP_OK) err = cmd_with_data(CMD_LUT, s_custom_lut, sizeof(s_custom_lut));
+        if (err == ESP_OK && !powered) {
+            powered = true;
+            err = epd_power_on();
+        }
+        frame.recipe = (int)recipe;
+        if (err == ESP_OK) err = epd_r39_frame(render_color_frame, &frame, 0, scans,
+                                               pll == 2 ? 19733 : 8401, cancel);
+        if (err == ESP_OK) ++complete;
+        vTaskDelay(1);
+    }
+    if (powered) err = epd_finish_powered(err);
+    ESP_LOGI(TAG, "R39 recipe updates: %u/60, %s", complete, esp_err_to_name(err));
+    return err;
 }

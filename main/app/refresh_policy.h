@@ -26,6 +26,7 @@ typedef enum {
     REFRESH_REASON_CONFIG_CHANGE = 1u << 6,
     REFRESH_REASON_BLE = 1u << 7,
     REFRESH_REASON_USER = 1u << 8,
+    REFRESH_REASON_CLOCK_TICK = 1u << 9,
 } refresh_reason_t;
 
 typedef enum {

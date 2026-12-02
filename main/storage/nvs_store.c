@@ -68,6 +68,9 @@ void nvs_store_config_defaults(nvs_store_config_t *config)
     strcpy(config->timezone, "Asia/Shanghai");
     strcpy(config->today_plan, "无");
     config->home_mode = NVS_STORE_MODE_CALENDAR;
+    config->fast_calendar_clock = 1;
+    config->fast_clock_page = 1;
+    config->clock_enabled = 1;
     config->auto_refresh_interval_sec = NVS_STORE_DEFAULT_REFRESH_SEC;
     config->wifi_tx_power_qdbm = NVS_STORE_DEFAULT_WIFI_TX_QDBM;
 }
@@ -80,8 +83,11 @@ bool nvs_store_config_is_valid(const nvs_store_config_t *config)
         !utf8_text_ok(config->today_plan, NVS_STORE_TODAY_PLAN_MAX)) {
         return false;
     }
-    if (config->rotation > 3 || config->home_mode > NVS_STORE_MODE_STATUS ||
+    if (config->rotation > 3 || config->home_mode > NVS_STORE_MODE_CLOCK ||
         config->current_photo_slot >= 4 ||
+        config->experimental_color_gray > 1 || config->fast_calendar_clock > 1 ||
+        config->clock_enabled > 1 || config->clock_seconds > 1 || config->fast_clock_page > 1 ||
+        (config->clock_seconds && (!config->fast_calendar_clock || !config->clock_enabled)) ||
         config->auto_refresh_interval_sec < NVS_STORE_MIN_REFRESH_SEC ||
         config->wifi_tx_power_qdbm > NVS_STORE_DEFAULT_WIFI_TX_QDBM) {
         return false;
@@ -103,7 +109,15 @@ bool nvs_store_config_normalize(nvs_store_config_t *config)
     config->timezone[NVS_STORE_TIMEZONE_MAX] = '\0';
     config->today_plan[NVS_STORE_TODAY_PLAN_MAX] = '\0';
     if (config->rotation > 3) config->rotation = 0;
-    if (config->home_mode > NVS_STORE_MODE_STATUS) config->home_mode = NVS_STORE_MODE_CALENDAR;
+    if (config->home_mode > NVS_STORE_MODE_CLOCK) config->home_mode = NVS_STORE_MODE_CALENDAR;
+    if (config->experimental_color_gray > 1) config->experimental_color_gray = 0;
+    if (config->fast_calendar_clock > 1) config->fast_calendar_clock = 1;
+    if (config->fast_clock_page > 1) config->fast_clock_page = 1;
+    if (config->clock_enabled > 1) config->clock_enabled = 1;
+    if (config->clock_seconds > 1) config->clock_seconds = 0;
+    if (config->clock_seconds && (!config->fast_calendar_clock || !config->clock_enabled)) {
+        config->clock_seconds = 0;
+    }
     if (config->current_photo_slot >= 4) config->current_photo_slot = 0;
     if (config->auto_refresh_interval_sec < NVS_STORE_MIN_REFRESH_SEC) {
         config->auto_refresh_interval_sec = NVS_STORE_MIN_REFRESH_SEC;
@@ -151,6 +165,12 @@ esp_err_t nvs_store_load(nvs_store_config_t *config)
     nvs_get_u64(handle, "weather_time", &config->weather_cache_unix);
     nvs_get_u8(handle, "wifi_tx_qdbm", &config->wifi_tx_power_qdbm);
     nvs_get_u8(handle, "ble_tx_level", &config->ble_tx_power_level);
+    nvs_get_u8(handle, "color_gray", &config->experimental_color_gray);
+    /* Old releases also wrote the disabled default when saving unrelated settings. */
+    nvs_get_u8(handle, "clock_fast_v2", &config->fast_calendar_clock);
+    nvs_get_u8(handle, "clock_enabled", &config->clock_enabled);
+    nvs_get_u8(handle, "clock_seconds", &config->clock_seconds);
+    nvs_get_u8(handle, "fast_clock_page", &config->fast_clock_page);
     nvs_close(handle);
     return nvs_store_config_normalize(config) ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
@@ -174,8 +194,62 @@ esp_err_t nvs_store_save(const nvs_store_config_t *config)
     if ((err = nvs_set_u64(handle, "weather_time", config->weather_cache_unix)) != ESP_OK) goto done;
     if ((err = nvs_set_u8(handle, "wifi_tx_qdbm", config->wifi_tx_power_qdbm)) != ESP_OK) goto done;
     if ((err = nvs_set_u8(handle, "ble_tx_level", config->ble_tx_power_level)) != ESP_OK) goto done;
+    if ((err = nvs_set_u8(handle, "color_gray", config->experimental_color_gray)) != ESP_OK) goto done;
+    if ((err = nvs_set_u8(handle, "clock_fast_v2", config->fast_calendar_clock)) != ESP_OK) goto done;
+    if ((err = nvs_set_u8(handle, "clock_enabled", config->clock_enabled)) != ESP_OK) goto done;
+    if ((err = nvs_set_u8(handle, "clock_seconds", config->clock_seconds)) != ESP_OK) goto done;
+    if ((err = nvs_set_u8(handle, "fast_clock_page", config->fast_clock_page)) != ESP_OK) goto done;
     err = nvs_commit(handle);
 done:
+    nvs_close(handle);
+    return err;
+}
+
+esp_err_t nvs_store_load_time(uint64_t *unix_time)
+{
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle);
+    if (err != ESP_OK) return err;
+    err = nvs_get_u64(handle, "clock_unix", unix_time);
+    nvs_close(handle);
+    return err;
+}
+
+esp_err_t nvs_store_save_time(uint64_t unix_time)
+{
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) return err;
+    err = nvs_set_u64(handle, "clock_unix", unix_time);
+    if (err == ESP_OK) err = nvs_commit(handle);
+    nvs_close(handle);
+    return err;
+}
+
+esp_err_t nvs_store_load_weather(weather_credentials_t *credentials)
+{
+    nvs_handle_t handle;
+    *credentials = (weather_credentials_t){0};
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return ESP_OK;
+    if (err != ESP_OK) return err;
+    size_t capacity = sizeof(*credentials);
+    err = nvs_get_blob(handle, "qweather", credentials, &capacity);
+    nvs_close(handle);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return ESP_OK;
+    if (err == ESP_OK && (capacity != sizeof(*credentials) || !weather_credentials_valid(credentials))) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return err;
+}
+
+esp_err_t nvs_store_save_weather(const weather_credentials_t *credentials)
+{
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) return err;
+    err = nvs_set_blob(handle, "qweather", credentials, sizeof(*credentials));
+    if (err == ESP_OK) err = nvs_commit(handle);
     nvs_close(handle);
     return err;
 }

@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
 
 #include "driver/uart.h"
 #include "driver/usb_serial_jtag.h"
@@ -54,6 +55,7 @@
 #include "ntp_manager.h"
 #include "ui_app.h"
 #include "wifi_manager.h"
+#include "wifi_scan.h"
 #include "weather_client.h"
 #include "ble_commands.h"
 #include "ble_service.h"
@@ -64,14 +66,16 @@ static wifi_manager_t s_wifi_manager;
 static ntp_manager_t s_ntp_manager;
 static ble_commands_t s_ble_commands;
 static weather_client_t s_weather_client;
+static weather_credentials_t s_weather_credentials;
 static refresh_queue_t *s_refresh_queue;
 static QueueHandle_t s_ble_frame_queue;
 static QueueHandle_t s_weather_request_queue;
-static bool s_ntp_refresh_sent;
 static bool s_wifi_started;
 static TaskHandle_t s_weather_task_handle;
 static SemaphoreHandle_t s_display_mutex;
 static SemaphoreHandle_t s_config_mutex;
+static TaskHandle_t s_network_task;
+static bool s_sntp_restart_pending;
 static bool s_usb_console_input;
 
 typedef struct {
@@ -97,23 +101,27 @@ static ble_command_workspace_t s_ble_command_workspace;
 static ble_queued_frame_t s_ble_rx_workspace;
 
 typedef struct {
-    char body[1024];
+    uint8_t body[2048];
     size_t length;
+    bool too_large;
 } weather_http_body_t;
 
 static esp_err_t network_init(void);
 static void refresh_task(void *arg);
 static void ntp_monitor_task(void *arg);
 static bool submit_refresh(uint32_t reason, bool force);
-static void ble_config_changed(void *ctx);
+static void ble_config_changed(void *ctx, uint8_t command);
 static void ble_rx_enqueue_frame(const ble_frame_view_t *frame, void *ctx);
 static void ble_command_task(void *arg);
 static void weather_task(void *arg);
 static bool start_weather_task(void);
 static int weather_request_enqueue(void *ctx);
+static ble_command_result_t ble_set_weather_credentials(void *ctx, const weather_credentials_t *credentials);
 static int ble_runtime_info(void *ctx, ble_runtime_info_t *info);
 static int ble_request_refresh(void *ctx, uint32_t reason, bool force);
 static int ble_apply_wifi_credentials(void *ctx);
+static ble_command_result_t ble_start_wifi_scan(uint16_t *id);
+static ble_command_result_t ble_read_wifi_scan(uint16_t id, uint8_t offset, wifi_scan_page_t *page);
 static esp_err_t weather_http_event(esp_http_client_event_t *event);
 
 static bool app_config_lock(void *ctx)
@@ -126,16 +134,6 @@ static void app_config_unlock(void *ctx)
 {
     SemaphoreHandle_t mutex = (SemaphoreHandle_t)ctx;
     if (mutex) xSemaphoreGive(mutex);
-}
-
-static bool app_has_wifi_credentials(void)
-{
-    bool has_credentials = false;
-    if (app_config_lock(s_config_mutex)) {
-        has_credentials = wifi_manager_has_credentials(&s_app_state.config);
-        app_config_unlock(s_config_mutex);
-    }
-    return has_credentials;
 }
 
 static bool handle_console_command(const char *command, size_t length)
@@ -208,15 +206,11 @@ static void console_task(void *arg)
                     continue;
                 }
                 line[len] = '\0';
-                if (s_display_mutex) {
-                    xSemaphoreTake(s_display_mutex, portMAX_DELAY);
-                }
-                if (!handle_console_command(line, len) &&
-                    !test_console_command(line, len)) {
-                    ESP_LOGW(TAG, "unknown command '%s'", line);
-                }
-                if (s_display_mutex) {
-                    xSemaphoreGive(s_display_mutex);
+                if (!handle_console_command(line, len)) {
+                    if (s_display_mutex) xSemaphoreTake(s_display_mutex, portMAX_DELAY);
+                    const bool handled = test_console_command(line, len);
+                    if (s_display_mutex) xSemaphoreGive(s_display_mutex);
+                    if (!handled) ESP_LOGW(TAG, "unknown command '%s'", line);
                 }
                 len = 0;
                 continue;
@@ -289,10 +283,8 @@ void app_main(void)
     weather_client_init(&s_weather_client,
                         s_app_state.config.latitude_e7,
                         s_app_state.config.longitude_e7);
-    if (s_app_state.config.weather_cache_unix != 0) {
-        s_weather_client.last.updated_unix =
-            s_app_state.config.weather_cache_unix;
-        s_weather_client.last.stale = true;
+    if (nvs_store_load_weather(&s_weather_credentials) != ESP_OK) {
+        s_weather_credentials = (weather_credentials_t){0};
     }
     s_config_mutex = xSemaphoreCreateMutex();
     ble_commands_init(&s_ble_commands, &s_app_state.config, nvs_store_save,
@@ -303,6 +295,9 @@ void app_main(void)
         .request_refresh = ble_request_refresh,
         .apply_wifi_credentials = ble_apply_wifi_credentials,
         .request_weather_refresh = weather_request_enqueue,
+        .set_weather_credentials = ble_set_weather_credentials,
+        .start_wifi_scan = ble_start_wifi_scan,
+        .read_wifi_scan = ble_read_wifi_scan,
     };
     ble_commands_set_ops(&s_ble_commands, &ble_ops);
     (void)app_state_set_refresh_interval(&s_app_state,
@@ -314,6 +309,15 @@ void app_main(void)
              WIFI_MANAGER_MAX_TX_POWER_QDBM,
              wifi_manager_effective_tx_power_qdbm());
     ntp_manager_init(&s_ntp_manager, s_app_state.config.timezone);
+    strlcpy(s_app_state.config.timezone, s_ntp_manager.timezone,
+            sizeof(s_app_state.config.timezone));
+    uint64_t saved_time;
+    const esp_err_t time_err = nvs_store_load_time(&saved_time);
+    if (time_err == ESP_OK && ntp_manager_restore_time(saved_time)) {
+        ESP_LOGI(TAG, "restored local clock from Flash (UTC %" PRIu64 ")", saved_time);
+    } else if (time_err != ESP_OK && time_err != ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGW(TAG, "clock checkpoint unavailable: %s", esp_err_to_name(time_err));
+    }
 
     s_refresh_queue = refresh_queue_create();
     if (!s_refresh_queue) {
@@ -399,7 +403,8 @@ void app_main(void)
      * the CPU0 idle task still gets watchdog-reset time slices throughout a
      * refresh. All initial and subsequent frames use this one serialized path. */
     const BaseType_t refresh_created = xTaskCreate(refresh_task, "epd_refresh", 3072, NULL, 0, NULL);
-    const BaseType_t ntp_created = xTaskCreate(ntp_monitor_task, "ntp_monitor", 2048, NULL, 4, NULL);
+    const BaseType_t ntp_created = xTaskCreate(ntp_monitor_task, "ntp_monitor", 3072, NULL, 4,
+                                             &s_network_task);
     /* Large protocol buffers live in s_ble_command_workspace.  The remaining
      * command path is small enough for 2 KiB words (8 KiB on ESP32-C3), which
      * keeps this task within the tight heap budget alongside the EPD worker. */
@@ -425,26 +430,38 @@ static bool submit_refresh(uint32_t reason, bool force)
         .requested_ms = (uint64_t)(esp_timer_get_time() / 1000),
     };
     if (!refresh_queue_submit(s_refresh_queue, &item)) {
-        ESP_LOGW(TAG, "refresh request queue full (reason=0x%" PRIx32 ")", reason);
+        ESP_LOGW(TAG, "invalid refresh request (reason=0x%" PRIx32 ")", reason);
         return false;
     }
     return true;
 }
 
-static void ble_config_changed(void *ctx)
+static void ble_config_changed(void *ctx, uint8_t command)
 {
-    (void)ctx;
     nvs_store_config_t config;
-    if (app_config_lock(s_config_mutex)) {
-        config = s_app_state.config;
-        app_config_unlock(s_config_mutex);
-        (void)ntp_manager_set_timezone(&s_ntp_manager, config.timezone);
-        (void)app_state_set_refresh_interval(&s_app_state,
-                                             config.auto_refresh_interval_sec);
-        weather_client_set_location(&s_weather_client, config.latitude_e7,
-                                     config.longitude_e7);
+    if (!app_config_lock(ctx)) return;
+    config = s_app_state.config;
+    if (command == BLE_CMD_SET_LOCATION) {
+        weather_client_set_location(&s_weather_client, config.latitude_e7, config.longitude_e7);
     }
-    submit_refresh(REFRESH_REASON_CONFIG_CHANGE, true);
+    app_config_unlock(ctx);
+    if (command == BLE_CMD_SET_TIMEZONE) {
+        (void)ntp_manager_set_timezone(&s_ntp_manager, config.timezone);
+    }
+    if (command == BLE_CMD_SET_CLOCK_PAGE_REFRESH && config.home_mode != UI_MODE_CLOCK) return;
+    if (config.home_mode == UI_MODE_CLOCK && command != BLE_CMD_SET_MODE &&
+        command != BLE_CMD_SET_ROTATION && command != BLE_CMD_SET_TIMEZONE &&
+        command != BLE_CMD_SET_CLOCK_PAGE_REFRESH) return;
+    uint32_t reason = REFRESH_REASON_CONFIG_CHANGE;
+    if (command == BLE_CMD_SET_MODE) {
+        reason = REFRESH_REASON_MODE_CHANGE;
+    } else if (command == BLE_CMD_PHOTO_END) {
+        reason = REFRESH_REASON_PHOTO_UPLOAD;
+    } else if (config.home_mode == UI_MODE_PHOTO && command != BLE_CMD_SET_ROTATION &&
+               command != BLE_CMD_NEXT_PHOTO && command != BLE_CMD_SET_DISPLAY_EXPERIMENTS) {
+        return;
+    }
+    submit_refresh(reason, true);
 }
 
 static void ble_rx_enqueue_frame(const ble_frame_view_t *frame, void *ctx)
@@ -528,17 +545,25 @@ static int ble_runtime_info(void *ctx, ble_runtime_info_t *info)
     if (!app_config_lock(s_config_mutex)) return -1;
     const bool wifi_credentials_present =
         wifi_manager_has_credentials(&s_app_state.config);
+    const weather_data_t weather = s_weather_client.last;
+    const bool wifi_connected = s_app_state.wifi_connected;
+    const bool ntp_synced = s_app_state.ntp_synced;
     app_config_unlock(s_config_mutex);
+    bool refresh_busy, refresh_failed;
+    refresh_queue_status(s_refresh_queue, &refresh_busy, &refresh_failed);
     *info = (ble_runtime_info_t){
-        .wifi_connected = s_app_state.wifi_connected,
+        .wifi_connected = wifi_connected,
         .wifi_credentials_present = wifi_credentials_present,
-        .ntp_synced = ntp_manager_is_synced(&s_ntp_manager),
-        .weather_valid = s_weather_client.last.valid,
-        .weather_stale = s_weather_client.last.stale,
+        .refresh_status_supported = true,
+        .refresh_busy = refresh_busy,
+        .refresh_failed = refresh_failed,
+        .ntp_synced = ntp_synced,
+        .weather_valid = weather.valid,
+        .weather_stale = weather.stale,
         .wifi_tx_power_qdbm = wifi_manager_effective_tx_power_qdbm(),
         .ble_tx_power_dbm = 6,
-        .weather_temperature_c10 = s_weather_client.last.temperature_c10,
-        .weather_updated_unix = s_weather_client.last.updated_unix,
+        .weather_temperature_c10 = weather.temperature_c10,
+        .weather_updated_unix = weather.updated_unix,
     };
     return 0;
 }
@@ -553,46 +578,32 @@ static int ble_apply_wifi_credentials(void *ctx)
 {
     (void)ctx;
     if (!s_wifi_started) return -1;
-
-    nvs_store_config_t config;
     if (!app_config_lock(s_config_mutex)) return -1;
-    config = s_app_state.config;
-    app_config_unlock(s_config_mutex);
-    if (!wifi_manager_has_credentials(&config)) {
-        (void)esp_wifi_disconnect();
-        s_app_state.wifi_connected = false;
-        s_wifi_manager.credentials_present = false;
-        s_wifi_manager.retries = 0;
-        s_wifi_manager.state = WIFI_MANAGER_DISCONNECTED;
-        ESP_LOGI(TAG, "saved Wi-Fi credentials cleared via BLE");
-        return 0;
-    }
-
-    wifi_config_t sta = {0};
-    memcpy(sta.sta.ssid, config.wifi_ssid,
-           strnlen(config.wifi_ssid, sizeof(sta.sta.ssid)));
-    memcpy(sta.sta.password, config.wifi_password,
-           strnlen(config.wifi_password, sizeof(sta.sta.password)));
-    (void)esp_wifi_disconnect();
-    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &sta);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "BLE Wi-Fi credentials saved but STA config failed: %s",
-                 esp_err_to_name(err));
-        return (int)err;
-    }
-    (void)wifi_manager_apply_tx_limit();
+    wifi_manager_credentials_changed(&s_wifi_manager);
     s_app_state.wifi_connected = false;
-    s_wifi_manager.credentials_present = true;
-    s_wifi_manager.retries = 0;
-    s_wifi_manager.state = WIFI_MANAGER_CONNECTING;
-    err = esp_wifi_connect();
-    if (err != ESP_OK && err != ESP_ERR_WIFI_CONN) {
-        ESP_LOGW(TAG, "BLE Wi-Fi credentials saved; connect request failed: %s",
-                 esp_err_to_name(err));
-        return (int)err;
-    }
-    ESP_LOGI(TAG, "Wi-Fi credentials received over BLE and saved; STA reconnect requested");
+    s_sntp_restart_pending = false;
+    app_config_unlock(s_config_mutex);
+    if (s_network_task) xTaskNotifyGive(s_network_task);
     return 0;
+}
+
+static ble_command_result_t ble_start_wifi_scan(uint16_t *id)
+{
+    if (!s_wifi_started) return BLE_COMMAND_STATE_ERROR;
+    if (!app_config_lock(s_config_mutex)) return BLE_COMMAND_STATE_ERROR;
+    const esp_err_t err = wifi_scan_start(id);
+    app_config_unlock(s_config_mutex);
+    if (err == ESP_ERR_WIFI_STATE) return BLE_COMMAND_BUSY;
+    if (err == ESP_OK) return BLE_COMMAND_OK;
+    ESP_LOGW(TAG, "could not start Wi-Fi scan: %s", esp_err_to_name(err));
+    return BLE_COMMAND_STATE_ERROR;
+}
+
+static ble_command_result_t ble_read_wifi_scan(uint16_t id, uint8_t offset, wifi_scan_page_t *page)
+{
+    const esp_err_t err = wifi_scan_read(id, offset, page);
+    if (err == ESP_OK) return BLE_COMMAND_OK;
+    return err == ESP_ERR_INVALID_ARG ? BLE_COMMAND_INVALID : BLE_COMMAND_STATE_ERROR;
 }
 
 static int weather_request_enqueue(void *ctx)
@@ -600,49 +611,154 @@ static int weather_request_enqueue(void *ctx)
     (void)ctx;
     if (!s_weather_request_queue) return -1;
     const uint8_t request = 1;
-    return xQueueSend(s_weather_request_queue, &request, 0) == pdTRUE ? 0 : -1;
+    return xQueueOverwrite(s_weather_request_queue, &request) == pdTRUE ? 0 : -1;
+}
+
+static ble_command_result_t ble_set_weather_credentials(void *ctx, const weather_credentials_t *credentials)
+{
+    if (!app_config_lock(ctx)) return BLE_COMMAND_STATE_ERROR;
+    const esp_err_t err = nvs_store_save_weather(credentials);
+    if (err == ESP_OK) {
+        s_weather_credentials = *credentials;
+        s_weather_client.last_failure_unix = 0;
+        if (!credentials->host[0]) s_weather_client.last = (weather_data_t){0};
+    }
+    app_config_unlock(ctx);
+    if (err != ESP_OK) return BLE_COMMAND_STORAGE_ERROR;
+    if (credentials->host[0]) (void)weather_request_enqueue(ctx);
+    else submit_refresh(REFRESH_REASON_WEATHER, true);
+    return BLE_COMMAND_OK;
+}
+
+static bool display_refresh_superseded(void)
+{
+    return refresh_queue_superseded(s_refresh_queue);
+}
+
+static int local_day(time_t unix_time)
+{
+    struct tm wall_time;
+    return unix_time >= NTP_MIN_VALID_UNIX && localtime_r(&unix_time, &wall_time)
+        ? wall_time.tm_year * 366 + wall_time.tm_yday : 0;
 }
 
 static void refresh_task(void *arg)
 {
     (void)arg;
+    uint64_t last_success_ms = 0;
+    uint64_t deferred_weather_ms = 0;
+    bool partial_paused = false;
+    int last_full_day = 0;
     refresh_queue_item_t item;
     while (true) {
-        if (!refresh_queue_receive(s_refresh_queue, &item, 1000)) continue;
-        refresh_queue_item_t extra;
-        while (refresh_queue_receive(s_refresh_queue, &extra, 0)) {
-            item.reason_mask |= extra.reason_mask;
-            item.force = item.force || extra.force;
+        if (!refresh_queue_receive(s_refresh_queue, &item, 1000)) {
+            if (deferred_weather_ms && (uint64_t)(esp_timer_get_time() / 1000) >= deferred_weather_ms) {
+                deferred_weather_ms = 0;
+                submit_refresh(REFRESH_REASON_WEATHER, false);
+            }
+            continue;
+        }
+        xSemaphoreTake(s_display_mutex, portMAX_DELAY);
+        refresh_queue_item_t pending;
+        if (refresh_queue_receive(s_refresh_queue, &pending, 0)) {
+            item.reason_mask |= pending.reason_mask;
+            item.force |= pending.force;
+            if (pending.requested_ms < item.requested_ms) item.requested_ms = pending.requested_ms;
         }
         nvs_store_config_t ui_config;
+        weather_data_t weather = {0};
+        bool weather_configured = false;
+        bool wifi_connected = false, ntp_synced = false;
         if (app_config_lock(s_config_mutex)) {
             ui_config = s_app_state.config;
+            weather = s_weather_client.last;
+            weather_configured = s_weather_credentials.host[0] &&
+                (ui_config.latitude_e7 || ui_config.longitude_e7);
+            wifi_connected = s_app_state.wifi_connected;
+            ntp_synced = s_app_state.ntp_synced;
             app_config_unlock(s_config_mutex);
         } else {
             nvs_store_config_defaults(&ui_config);
+        }
+        const uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000);
+        const bool clock_page = ui_config.home_mode == UI_MODE_CLOCK;
+        if (clock_page && (item.reason_mask & REFRESH_REASON_WEATHER)) {
+            item.reason_mask &= ~REFRESH_REASON_WEATHER;
+            if (item.reason_mask == REFRESH_REASON_CLOCK_TICK) item.force = false;
+        }
+        const bool clock_tick_only = item.reason_mask == REFRESH_REASON_CLOCK_TICK;
+        const bool clock_mode = nvs_store_shows_clock(&ui_config);
+        const bool fast_clock = clock_page ? ui_config.fast_clock_page : ui_config.fast_calendar_clock;
+        const int wall_day = local_day(time(NULL));
+        const bool day_changed = ui_config.home_mode != UI_MODE_PHOTO &&
+                                 wall_day && last_full_day != wall_day;
+        const bool partial_clock = clock_tick_only && clock_mode && fast_clock &&
+                                   !day_changed && !partial_paused;
+        const uint32_t network_reasons = REFRESH_REASON_NTP_SYNC | REFRESH_REASON_WEATHER;
+        const bool photo_network_update = ui_config.home_mode == UI_MODE_PHOTO &&
+            (item.reason_mask & ~network_reasons) == 0;
+        const uint64_t next_automatic_ms = last_success_ms + 1000ull * ui_config.auto_refresh_interval_sec;
+        const bool automatic_cooldown = !item.force && last_success_ms != 0 && now_ms < next_automatic_ms;
+        const bool skip_clock = clock_tick_only &&
+            (!clock_mode || (!clock_page && fast_clock && partial_paused && !day_changed));
+        if (!item.reason_mask || skip_clock ||
+            (!partial_clock && !day_changed && (photo_network_update || automatic_cooldown))) {
+            if (!photo_network_update && (item.reason_mask & REFRESH_REASON_WEATHER)) {
+                deferred_weather_ms = next_automatic_ms;
+            }
+            xSemaphoreGive(s_display_mutex);
+            refresh_queue_finish(s_refresh_queue, false, false);
+            continue;
         }
         ui_app_state_t ui_state = {
             .mode = (ui_mode_t)ui_config.home_mode,
             .photo_slot = ui_config.current_photo_slot,
             .rotation = ui_config.rotation,
-            .wifi_connected = s_app_state.wifi_connected,
-            .ntp_synced = ntp_manager_is_synced(&s_ntp_manager),
-            .weather_stale = s_app_state.weather_stale,
-            .temperature_c10 = s_app_state.weather_temperature_c10,
+            .wifi_connected = wifi_connected,
+            .ntp_synced = ntp_synced,
+            .weather_stale = weather.stale,
+            .weather_configured = weather_configured,
+            .temperature_c10 = weather.temperature_c10,
+            .weather_condition = weather.condition,
+            .clock_enabled = ui_config.clock_enabled,
+            .clock_seconds = ui_config.clock_seconds,
+            .experimental_color_gray = ui_config.experimental_color_gray,
+            .fast_calendar_clock = ui_config.fast_calendar_clock,
         };
-        if (s_weather_client.last.valid) {
-            strlcpy(ui_state.weather_summary, s_weather_client.last.summary,
+        if (weather.valid) {
+            strlcpy(ui_state.weather_summary, weather.summary,
                     sizeof(ui_state.weather_summary));
         }
-        strlcpy(ui_state.timezone, ui_config.timezone,
-                sizeof(ui_state.timezone));
         strlcpy(ui_state.today_plan, ui_config.today_plan,
                 sizeof(ui_state.today_plan));
-        xSemaphoreTake(s_display_mutex, portMAX_DELAY);
+        const uint64_t started_ms = (uint64_t)(esp_timer_get_time() / 1000);
+        if (!partial_clock) {
+            refresh_queue_begin_full(s_refresh_queue);
+            ESP_LOGI(TAG, "EPD start: reasons=0x%" PRIx32 " mode=%u slot=%u queue=%" PRIu64 " ms",
+                     item.reason_mask, (unsigned)ui_state.mode, (unsigned)ui_state.photo_slot + 1u,
+                     started_ms - item.requested_ms);
+        }
         ui_app_set_state(&ui_state);
-        int result = ui_app_render();   /* 内部已包含条带流式 epd_display */
+        const esp_err_t result = partial_clock ? ui_app_refresh_clock() :
+            ui_app_render(display_refresh_superseded);
         xSemaphoreGive(s_display_mutex);
-        if (result != 0) ESP_LOGE(TAG, "queued EPD refresh failed: %d", result);
+        const uint64_t ended_ms = (uint64_t)(esp_timer_get_time() / 1000);
+        const bool superseded = result == ESP_ERR_NOT_FINISHED;
+        refresh_queue_finish(s_refresh_queue, !superseded, result == ESP_OK);
+        if (superseded) {
+            ESP_LOGI(TAG, "EPD superseded after %" PRIu64 " ms", ended_ms - started_ms);
+        } else if (result == ESP_OK) {
+            if (!partial_clock) {
+                last_success_ms = ended_ms;
+                last_full_day = wall_day;
+                deferred_weather_ms = 0;
+                partial_paused = false;
+                ESP_LOGI(TAG, "EPD done: total=%" PRIu64 " ms", ended_ms - started_ms);
+            }
+        } else {
+            if (clock_tick_only && fast_clock) partial_paused = true;
+            ESP_LOGE(TAG, "queued EPD refresh failed: %s", esp_err_to_name(result));
+        }
     }
 }
 
@@ -650,52 +766,105 @@ static void network_event_handler(void *arg, esp_event_base_t event_base,
                                   int32_t event_id, void *event_data)
 {
     (void)arg;
-    (void)event_data;
-    if (event_base == WIFI_EVENT) {
-        if (event_id == WIFI_EVENT_STA_START) {
-            if (app_has_wifi_credentials()) {
-                (void)esp_wifi_connect();
-            } else {
-                s_wifi_manager.state = WIFI_MANAGER_DISCONNECTED;
-                ESP_LOGI(TAG, "Wi-Fi waiting for credentials over BLE");
-            }
-        } else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
-            s_app_state.wifi_connected = false;
-            if (s_wifi_manager.retries < UINT8_MAX) s_wifi_manager.retries++;
-            if (s_wifi_manager.retries >= 3) {
-                s_wifi_manager.state = WIFI_MANAGER_DISCONNECTED;
-                ESP_LOGW(TAG, "Wi-Fi retry limit reached; waiting for new BLE credentials");
-            } else if (app_has_wifi_credentials()) {
-                ESP_LOGW(TAG, "Wi-Fi disconnected; reconnect attempt %u",
-                         s_wifi_manager.retries);
-                (void)esp_wifi_connect();
-            }
-        }
-    } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
-        s_app_state.wifi_connected = true;
-        s_wifi_manager.state = WIFI_MANAGER_CONNECTED;
-        s_wifi_manager.retries = 0;
-        ESP_LOGI(TAG, "Wi-Fi connected; starting SNTP");
-        if (!start_weather_task()) {
-            ESP_LOGW(TAG, "weather task deferred: insufficient heap");
-        }
-        if (!s_ntp_manager.started && ntp_manager_start(&s_ntp_manager) != 0) {
-            ESP_LOGE(TAG, "SNTP initialization failed");
-        }
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_SCAN_DONE) {
+        const wifi_event_sta_scan_done_t *done = event_data;
+        wifi_scan_complete(done ? done->status : 1);
+        if (s_network_task) xTaskNotifyGive(s_network_task);
+        return;
     }
+    const bool disconnected = event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED;
+    const bool got_ip = event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP;
+    const bool lost_ip = event_base == IP_EVENT && event_id == IP_EVENT_STA_LOST_IP;
+    if ((!disconnected && !got_ip && !lost_ip) || !app_config_lock(s_config_mutex)) return;
+
+    const uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000);
+    if (disconnected) {
+        wifi_manager_disconnected(&s_wifi_manager, now_ms);
+        const wifi_event_sta_disconnected_t *data = event_data;
+        ESP_LOGI(TAG, "Wi-Fi disconnected (reason=%u), retry delay=%" PRIu64 " ms",
+                 data ? (unsigned)data->reason : 0,
+                 s_wifi_manager.action_at_ms > now_ms ? s_wifi_manager.action_at_ms - now_ms : 0);
+    } else if (lost_ip) {
+        wifi_manager_lost_ip(&s_wifi_manager, now_ms);
+    }
+    s_app_state.wifi_connected = got_ip && wifi_manager_got_ip(&s_wifi_manager);
+    s_sntp_restart_pending = s_app_state.wifi_connected;
+    app_config_unlock(s_config_mutex);
+    if (s_network_task) xTaskNotifyGive(s_network_task);
+}
+
+static void service_wifi(uint64_t now_ms)
+{
+    static uint64_t sntp_retry_at_ms;
+    if (!s_wifi_started || !app_config_lock(s_config_mutex)) return;
+    wifi_manager_poll(&s_wifi_manager, &s_app_state.config, now_ms, wifi_scan_active());
+    const bool start_sntp = s_app_state.wifi_connected && (s_sntp_restart_pending ||
+                           (sntp_retry_at_ms && now_ms >= sntp_retry_at_ms));
+    if (start_sntp) s_sntp_restart_pending = false;
+    app_config_unlock(s_config_mutex);
+    if (!start_sntp) return;
+
+    ESP_LOGI(TAG, "Wi-Fi has IP; requesting SNTP sync");
+    if (ntp_manager_start(&s_ntp_manager) == 0) {
+        sntp_retry_at_ms = 0;
+    } else {
+        ESP_LOGW(TAG, "SNTP start failed; retrying in 30 seconds");
+        sntp_retry_at_ms = now_ms + 30000u;
+    }
+    if (!start_weather_task()) ESP_LOGW(TAG, "weather task deferred: insufficient heap");
 }
 
 static void ntp_monitor_task(void *arg)
 {
     (void)arg;
+    const uint64_t checkpoint_interval_ms = 30u * 60u * 1000u;
+    uint64_t checkpoint_at_ms = (uint64_t)(esp_timer_get_time() / 1000) + checkpoint_interval_ms;
+    int64_t previous_wall_us = 0, previous_mono_us = 0;
+    time_t last_tick = -1;
+    int previous_day = 0;
     while (true) {
-        if (!s_ntp_refresh_sent && ntp_manager_is_synced(&s_ntp_manager)) {
-            s_ntp_refresh_sent = true;
-            s_app_state.ntp_synced = true;
-            ESP_LOGI(TAG, "first NTP sync complete");
-            submit_refresh(REFRESH_REASON_NTP_SYNC, true);
+        service_wifi((uint64_t)(esp_timer_get_time() / 1000));
+        const bool synced = ntp_manager_take_sync(&s_ntp_manager);
+        bool first_sync = false, show_clock = false, seconds = false, show_date = false;
+        if (app_config_lock(s_config_mutex)) {
+            const nvs_store_config_t *config = &s_app_state.config;
+            first_sync = synced && !s_app_state.ntp_synced;
+            s_app_state.ntp_synced |= synced;
+            show_clock = nvs_store_shows_clock(config);
+            seconds = config->home_mode == UI_MODE_CALENDAR_CLOCK && config->clock_seconds;
+            show_date = config->home_mode != UI_MODE_PHOTO;
+            app_config_unlock(s_config_mutex);
         }
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        struct timeval now = {0};
+        gettimeofday(&now, NULL);
+        const int64_t monotonic_us = esp_timer_get_time();
+        const int64_t wall_us = (int64_t)now.tv_sec * 1000000 + now.tv_usec;
+        const bool valid = now.tv_sec >= NTP_MIN_VALID_UNIX;
+        const bool jumped = valid && previous_wall_us &&
+            llabs((wall_us - previous_wall_us) - (monotonic_us - previous_mono_us)) >= 2000000;
+        previous_wall_us = valid ? wall_us : 0;
+        previous_mono_us = monotonic_us;
+        if (synced) ESP_LOGI(TAG, "SNTP sync complete (UTC %lld)", (long long)now.tv_sec);
+        if (first_sync || jumped) submit_refresh(REFRESH_REASON_NTP_SYNC, true);
+
+        const uint64_t now_ms = (uint64_t)(monotonic_us / 1000);
+        if (valid && (first_sync || jumped || now_ms >= checkpoint_at_ms)) {
+            const esp_err_t err = nvs_store_save_time((uint64_t)now.tv_sec);
+            checkpoint_at_ms = now_ms + (err == ESP_OK ? checkpoint_interval_ms : 60000u);
+            if (err != ESP_OK) ESP_LOGW(TAG, "clock checkpoint failed: %s", esp_err_to_name(err));
+        }
+
+        const int day = show_date ? local_day(now.tv_sec) : 0;
+        if (day && previous_day && day != previous_day && !jumped && !first_sync) {
+            submit_refresh(REFRESH_REASON_AUTO_TIMER, false);
+        }
+        previous_day = day;
+
+        const time_t tick = show_clock && valid ? now.tv_sec / (seconds ? 1 : 60) : -1;
+        if (tick != -1 && tick != last_tick) submit_refresh(REFRESH_REASON_CLOCK_TICK, false);
+        last_tick = tick;
+        const unsigned delay_ms = show_clock ? 1000u - (unsigned)now.tv_usec / 1000u : 1000u;
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(delay_ms) + 1u);
     }
 }
 
@@ -707,133 +876,78 @@ static esp_err_t weather_http_event(esp_http_client_event_t *event)
     }
     weather_http_body_t *body = event->user_data;
     const size_t length = (size_t)event->data_len;
-    if (length >= sizeof(body->body) - body->length) return ESP_FAIL;
+    if (body->too_large || length > sizeof(body->body) - body->length) {
+        body->too_large = true;
+        return ESP_FAIL;
+    }
     memcpy(body->body + body->length, event->data, length);
     body->length += length;
-    body->body[body->length] = '\0';
     return ESP_OK;
 }
 
-static bool weather_json_number(const char *json, const char *key, double *out)
+static void weather_fetch_once(bool explicit_request)
 {
-    if (!json || !key || !out) return false;
-    char quoted_key[40];
-    const int key_len = snprintf(quoted_key, sizeof(quoted_key), "\"%s\"", key);
-    if (key_len <= 0 || (size_t)key_len >= sizeof(quoted_key)) return false;
-
-    /* open-meteo 在同一响应里对同名键可能出现两次：current_units 里是字符串
-     * （如 "temperature_2m":"°C"），current 里才是数值。strstr 会先命中
-     * 前面的字符串项导致 strtod 失败。因此遇到非数值匹配要继续往后找，
-     * 直到真正的数值项。 */
-    const char *cursor = json;
-    while ((cursor = strstr(cursor, quoted_key)) != NULL) {
-        const char *p = cursor + key_len;
-        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
-        if (*p != ':') { cursor += 1; continue; }
-        ++p;
-        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
-        char *end = NULL;
-        const double value = strtod(p, &end);
-        if (end != p) { /* 解析出了数值 */
-            if (value != value || value > 1000000.0 || value < -1000000.0) {
-                return false; /* 数值确实非法 */
-            }
-            *out = value;
-            return true;
-        }
-        /* 非数值（如 "°C"），继续找下一处同名键。 */
-        cursor += 1;
+    weather_credentials_t credentials;
+    weather_data_t data = {0};
+    if (!app_config_lock(s_config_mutex)) return;
+    if (!s_app_state.wifi_connected || time(NULL) < NTP_MIN_VALID_UNIX) {
+        app_config_unlock(s_config_mutex);
+        return;
     }
-    return false;
-}
-
-static const char *weather_summary_for_code(int code)
-{
-    if (code == 0) return "晴";
-    if (code == 1 || code == 2) return "多云";
-    if (code == 3) return "阴";
-    if (code == 45 || code == 48) return "雾";
-    if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82)) return "小雨";
-    if ((code >= 71 && code <= 77) || code == 85 || code == 86) return "降雪";
-    if (code >= 95 && code <= 99) return "雷雨";
-    return "天气";
-}
-
-static bool weather_fetch_once(void)
-{
-    if (!s_app_state.wifi_connected) return false;
-    nvs_store_config_t config;
-    if (!app_config_lock(s_config_mutex)) return false;
-    config = s_app_state.config;
+    data.latitude_e7 = s_weather_client.latitude_e7;
+    data.longitude_e7 = s_weather_client.longitude_e7;
+    credentials = s_weather_credentials;
     app_config_unlock(s_config_mutex);
-    if (config.latitude_e7 == 0 && config.longitude_e7 == 0) {
-        ESP_LOGI(TAG, "weather skipped: no location configured");
-        return false;
-    }
+    if (!credentials.host[0] || (data.latitude_e7 == 0 && data.longitude_e7 == 0)) return;
 
-    char url[256];
-    snprintf(url, sizeof(url),
-             "https://api.open-meteo.com/v1/forecast?latitude=%.7f&longitude=%.7f&current=temperature_2m,weather_code&timezone=auto",
-             (double)config.latitude_e7 / 10000000.0,
-             (double)config.longitude_e7 / 10000000.0);
+    char url[224];
+    if (!weather_qweather_url(url, sizeof(url), data.latitude_e7, data.longitude_e7, credentials.host)) return;
     weather_http_body_t body = {0};
     const esp_http_client_config_t http_config = {
         .url = url,
         .timeout_ms = 12000,
+        .disable_auto_redirect = true,
         .event_handler = weather_http_event,
         .user_data = &body,
         .crt_bundle_attach = esp_crt_bundle_attach,
     };
     esp_http_client_handle_t client = esp_http_client_init(&http_config);
-    if (!client) return false;
-    const esp_err_t request_err = esp_http_client_perform(client);
-    const int status_code = esp_http_client_get_status_code(client);
-    esp_http_client_cleanup(client);
-    double temperature = 0.0;
-    double weather_code = -1.0;
-    const bool parsed = body.length != 0 &&
-        weather_json_number(body.body, "temperature_2m", &temperature) &&
-        weather_json_number(body.body, "weather_code", &weather_code);
-    if (request_err != ESP_OK || status_code != 200 || !parsed ||
-        temperature < -100.0 || temperature > 100.0 ||
-        weather_code < 0 || weather_code > 255) {
-        weather_client_mark_failure(&s_weather_client,
-                                    (uint64_t)time(NULL));
-        s_app_state.weather_stale = s_weather_client.last.valid;
-        ESP_LOGW(TAG, "weather update failed (err=%s http=%d)",
-                 esp_err_to_name(request_err), status_code);
-        if (s_weather_client.last.valid) {
-            submit_refresh(REFRESH_REASON_WEATHER, false);
-        }
-        return false;
-    }
+    esp_err_t request_err = client ? esp_http_client_set_header(client, "X-QW-Api-Key", credentials.key)
+                                  : ESP_ERR_NO_MEM;
+    if (request_err == ESP_OK) request_err = esp_http_client_set_header(client, "Accept-Encoding", "gzip");
+    if (request_err == ESP_OK) request_err = esp_http_client_perform(client);
+    const int http_status = client ? esp_http_client_get_status_code(client) : 0;
+    if (client) esp_http_client_cleanup(client);
 
+    const bool success = request_err == ESP_OK && http_status == 200 && !body.too_large &&
+        weather_qweather_parse(body.body, body.length, &data);
     const time_t now = time(NULL);
-    weather_data_t data = {
-        .latitude_e7 = config.latitude_e7,
-        .longitude_e7 = config.longitude_e7,
-        .temperature_c10 = (int16_t)(temperature * 10.0 +
-                                     (temperature < 0 ? -0.5 : 0.5)),
-        .updated_unix = now > 0 ? (uint64_t)now : 0,
-        .valid = true,
-        .stale = false,
-    };
-    strlcpy(data.summary, weather_summary_for_code((int)weather_code),
-            sizeof(data.summary));
-    weather_client_mark_success(&s_weather_client, &data);
-    s_app_state.weather_valid = true;
-    s_app_state.weather_stale = false;
-    s_app_state.weather_temperature_c10 = data.temperature_c10;
-    s_app_state.weather_updated_unix = data.updated_unix;
-    if (app_config_lock(s_config_mutex)) {
-        s_app_state.config.weather_cache_unix = data.updated_unix;
-        (void)nvs_store_save(&s_app_state.config);
-        app_config_unlock(s_config_mutex);
+    data.updated_unix = now > 0 ? (uint64_t)now : 0;
+
+    if (!app_config_lock(s_config_mutex)) return;
+    const bool current = data.latitude_e7 == s_weather_client.latitude_e7 &&
+        data.longitude_e7 == s_weather_client.longitude_e7 &&
+        memcmp(&credentials, &s_weather_credentials, sizeof(credentials)) == 0;
+    bool redraw = false;
+    if (current) {
+        if (success) {
+            weather_client_mark_success(&s_weather_client, &data);
+            redraw = true;
+        } else {
+            redraw = s_weather_client.last.valid && !s_weather_client.last.stale;
+            weather_client_mark_failure(&s_weather_client, data.updated_unix);
+        }
     }
-    ESP_LOGI(TAG, "weather updated: %s %.1f C",
-             data.summary, temperature);
-    submit_refresh(REFRESH_REASON_WEATHER, false);
-    return true;
+    app_config_unlock(s_config_mutex);
+    if (!current) return;
+    if (success) {
+        ESP_LOGI(TAG, "QWeather updated: %s %.1f C",
+                 data.summary, (double)data.temperature_c10 / 10.0);
+    } else {
+        ESP_LOGW(TAG, "QWeather failed: transport=%s http=%d body_bytes=%u",
+                 esp_err_to_name(request_err), http_status, (unsigned)body.length);
+    }
+    if (redraw) submit_refresh(REFRESH_REASON_WEATHER, success && explicit_request);
 }
 
 static void weather_task(void *arg)
@@ -842,16 +956,14 @@ static void weather_task(void *arg)
     uint8_t request;
     for (;;) {
         const bool explicit_request = xQueueReceive(
-            s_weather_request_queue, &request, pdMS_TO_TICKS(60000)) == pdTRUE;
+            s_weather_request_queue, &request, pdMS_TO_TICKS(10000)) == pdTRUE;
         const time_t now = time(NULL);
-        const bool scheduled = now >= 1000000000 &&
-            weather_client_due(&s_weather_client, (uint64_t)now);
-        if ((!explicit_request && !scheduled) || !s_app_state.wifi_connected) {
-            continue;
+        bool scheduled = false;
+        if (now >= NTP_MIN_VALID_UNIX && app_config_lock(s_config_mutex)) {
+            scheduled = s_weather_credentials.host[0] && weather_client_due(&s_weather_client, (uint64_t)now);
+            app_config_unlock(s_config_mutex);
         }
-        s_weather_client.request_in_flight = true;
-        (void)weather_fetch_once();
-        s_weather_client.request_in_flight = false;
+        if (explicit_request || scheduled) weather_fetch_once(explicit_request);
     }
 }
 
@@ -879,34 +991,23 @@ static esp_err_t network_init(void)
     wifi_init_config_t config = WIFI_INIT_CONFIG_DEFAULT();
     err = esp_wifi_init(&config);
     if (err != ESP_OK) return err;
+    if (wifi_scan_init() != ESP_OK) ESP_LOGW(TAG, "Wi-Fi scan unavailable: no memory");
     err = esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
                                      network_event_handler, NULL);
     if (err != ESP_OK) return err;
     err = esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
                                      network_event_handler, NULL);
+    if (err == ESP_OK) err = esp_event_handler_register(IP_EVENT, IP_EVENT_STA_LOST_IP,
+                                                        network_event_handler, NULL);
     if (err != ESP_OK) return err;
-    wifi_manager_init(&s_wifi_manager, &s_app_state.config);
     err = esp_wifi_set_mode(WIFI_MODE_STA);
     if (err == ESP_OK) err = esp_wifi_set_storage(WIFI_STORAGE_RAM);
     if (err != ESP_OK) return err;
-    wifi_config_t sta = {0};
-    if (wifi_manager_has_credentials(&s_app_state.config)) {
-        memcpy(sta.sta.ssid, s_app_state.config.wifi_ssid,
-               strnlen(s_app_state.config.wifi_ssid, sizeof(sta.sta.ssid)));
-        memcpy(sta.sta.password, s_app_state.config.wifi_password,
-               strnlen(s_app_state.config.wifi_password,
-                       sizeof(sta.sta.password)));
-    }
-    err = esp_wifi_set_config(WIFI_IF_STA, &sta);
-    if (err == ESP_OK) {
-        /* Apply before start so the first STA frame is capped;
-         * repeat after start because some controller revisions only accept
-         * the setter once the driver is running. */
-        (void)wifi_manager_apply_tx_limit();
-        s_wifi_started = true;
-        err = esp_wifi_start();
-        if (err != ESP_OK) s_wifi_started = false;
-    }
+    wifi_manager_credentials_changed(&s_wifi_manager);
+    /* Some controller revisions only accept the power limit after startup. */
+    (void)wifi_manager_apply_tx_limit();
+    err = esp_wifi_start();
+    s_wifi_started = err == ESP_OK;
     if (err == ESP_OK) {
         (void)wifi_manager_apply_tx_limit();
     }

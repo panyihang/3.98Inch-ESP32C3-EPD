@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "../app/refresh_policy.h"
+#include "../net/ntp_manager.h"
 
 typedef void (*config_mutator_t)(nvs_store_config_t *config,
                                  const void *argument);
@@ -49,13 +50,14 @@ static bool timezone_is_valid(const uint8_t *value, size_t length)
         const bool valid = (c >= 'a' && c <= 'z') ||
                            (c >= 'A' && c <= 'Z') ||
                            (c >= '0' && c <= '9') || c == '_' || c == '+' ||
-                           c == '-' || c == '.' || c == '/';
+                           c == '-' || c == '.' || c == '/' || c == ':' || c == ',';
         if (!valid || (c == '/' && i > 0 && value[i - 1] == '/')) return false;
     }
     return true;
 }
 
 static ble_command_result_t update_config(ble_commands_t *commands,
+                                          uint8_t command,
                                           config_mutator_t mutate,
                                           const void *argument)
 {
@@ -75,7 +77,7 @@ static ble_command_result_t update_config(ble_commands_t *commands,
     }
     *commands->config = updated;
     if (commands->unlock) commands->unlock(commands->ctx);
-    if (commands->config_changed) commands->config_changed(commands->ctx);
+    if (commands->config_changed) commands->config_changed(commands->ctx, command);
     return BLE_COMMAND_OK;
 }
 
@@ -87,6 +89,20 @@ static void set_rotation(nvs_store_config_t *config, const void *argument)
 static void set_mode(nvs_store_config_t *config, const void *argument)
 {
     config->home_mode = *(const uint8_t *)argument;
+}
+
+static void set_display_experiments(nvs_store_config_t *config, const void *argument)
+{
+    const uint8_t *values = argument;
+    config->experimental_color_gray = values[0];
+    config->fast_calendar_clock = values[1];
+    config->clock_enabled = values[2];
+    config->clock_seconds = values[3];
+}
+
+static void set_clock_page_refresh(nvs_store_config_t *config, const void *argument)
+{
+    config->fast_clock_page = *(const uint8_t *)argument;
 }
 
 static void set_photo_slot(nvs_store_config_t *config, const void *argument)
@@ -155,7 +171,7 @@ static void set_today_plan(nvs_store_config_t *config, const void *argument)
 void ble_commands_init(ble_commands_t *commands, nvs_store_config_t *config,
                        esp_err_t (*persist)(const nvs_store_config_t *config),
                        bool (*lock)(void *ctx), void (*unlock)(void *ctx),
-                       void (*config_changed)(void *ctx), void *ctx)
+                       void (*config_changed)(void *ctx, uint8_t command), void *ctx)
 {
     if (!commands) return;
     memset(commands, 0, sizeof(*commands));
@@ -176,7 +192,8 @@ void ble_commands_set_ops(ble_commands_t *commands,
 }
 
 static ble_command_result_t build_device_info(ble_commands_t *commands,
-                                              ble_command_reply_t *reply)
+                                              ble_command_reply_t *reply,
+                                              bool clock_page_info)
 {
     if (!commands->ops.get_runtime_info) return BLE_COMMAND_NOT_SUPPORTED;
     nvs_store_config_t config;
@@ -203,6 +220,11 @@ static ble_command_result_t build_device_info(ble_commands_t *commands,
     if (runtime.weather_valid) flags |= 1u << 2;
     if (runtime.weather_stale) flags |= 1u << 3;
     if (runtime.wifi_credentials_present) flags |= 1u << 4;
+    if (runtime.refresh_status_supported) {
+        flags |= 1u << 5;
+        if (runtime.refresh_busy) flags |= 1u << 6;
+        if (runtime.refresh_failed) flags |= 1u << 7;
+    }
     reply->data[reply->length++] = flags;
     reply->data[reply->length++] = (uint8_t)runtime.wifi_tx_power_qdbm;
     reply->data[reply->length++] = (uint8_t)runtime.ble_tx_power_dbm;
@@ -229,6 +251,12 @@ static ble_command_result_t build_device_info(ble_commands_t *commands,
     append_u32(reply, commands->upload.active
                          ? commands->upload.state.total_len : 0u);
     append_u32(reply, ble_upload_next_offset(&commands->upload));
+    reply->data[reply->length++] = (uint8_t)(
+        (config.experimental_color_gray ? 1u : 0u) |
+        (config.fast_calendar_clock ? 2u : 0u) |
+        (config.clock_enabled ? 4u : 0u) |
+        (config.clock_seconds ? 8u : 0u) |
+        (clock_page_info ? (config.fast_clock_page ? 0x30u : 0x10u) : 0u));
     return BLE_COMMAND_OK;
 }
 
@@ -263,21 +291,38 @@ static ble_command_result_t process_uncached(ble_commands_t *commands,
 
     switch (frame->type) {
     case BLE_CMD_GET_INFO:
+        if (frame->payload_len == 1 && frame->payload[0] == 1u) {
+            return build_device_info(commands, reply, true);
+        }
         if (!payload_is_empty(frame)) return BLE_COMMAND_INVALID;
-        return build_device_info(commands, reply);
+        return build_device_info(commands, reply, false);
 
     case BLE_CMD_SET_ROTATION:
         if (frame->payload_len != 1 || frame->payload[0] > 3u) {
             return BLE_COMMAND_INVALID;
         }
-        return update_config(commands, set_rotation, frame->payload);
+        return update_config(commands, frame->type, set_rotation, frame->payload);
 
     case BLE_CMD_SET_MODE:
         if (frame->payload_len != 1 ||
-            frame->payload[0] > NVS_STORE_MODE_STATUS) {
+            frame->payload[0] > NVS_STORE_MODE_CLOCK) {
             return BLE_COMMAND_INVALID;
         }
-        return update_config(commands, set_mode, frame->payload);
+        return update_config(commands, frame->type, set_mode, frame->payload);
+
+    case BLE_CMD_SET_DISPLAY_EXPERIMENTS:
+        if (frame->payload_len != 4 || frame->payload[0] > 1 ||
+            frame->payload[1] > 1 || frame->payload[2] > 1 ||
+            frame->payload[3] > 1 || (frame->payload[3] &&
+                (!frame->payload[2] || !frame->payload[1]))) {
+            return BLE_COMMAND_INVALID;
+        }
+        return update_config(commands, frame->type, set_display_experiments,
+                             frame->payload);
+
+    case BLE_CMD_SET_CLOCK_PAGE_REFRESH:
+        if (frame->payload_len != 1 || frame->payload[0] > 1u) return BLE_COMMAND_INVALID;
+        return update_config(commands, frame->type, set_clock_page_refresh, frame->payload);
 
     case BLE_CMD_REFRESH:
         if (!payload_is_empty(frame)) return BLE_COMMAND_INVALID;
@@ -295,7 +340,7 @@ static ble_command_result_t process_uncached(ble_commands_t *commands,
         next = (uint8_t)((commands->config->current_photo_slot + 1u) %
                          PHOTO_STORE_SLOT_COUNT);
         if (commands->unlock) commands->unlock(commands->ctx);
-        const ble_command_result_t status = update_config(commands,
+        const ble_command_result_t status = update_config(commands, frame->type,
                                                           set_photo_slot,
                                                           &next);
         if (status == BLE_COMMAND_OK) reply->data[reply->length++] = next;
@@ -308,7 +353,8 @@ static ble_command_result_t process_uncached(ble_commands_t *commands,
         }
         char timezone[NVS_STORE_TIMEZONE_MAX + 1] = {0};
         memcpy(timezone, frame->payload, frame->payload_len);
-        return update_config(commands, set_timezone, timezone);
+        if (!ntp_manager_timezone_supported(timezone)) return BLE_COMMAND_INVALID;
+        return update_config(commands, frame->type, set_timezone, timezone);
     }
 
     case BLE_CMD_SET_LOCATION: {
@@ -317,7 +363,7 @@ static ble_command_result_t process_uncached(ble_commands_t *commands,
             .latitude_e7 = (int32_t)read_le32(frame->payload),
             .longitude_e7 = (int32_t)read_le32(frame->payload + 4),
         };
-        const ble_command_result_t status = update_config(commands,
+        const ble_command_result_t status = update_config(commands, frame->type,
                                                           set_location,
                                                           &location);
         if (status != BLE_COMMAND_OK) return status;
@@ -355,10 +401,61 @@ static ble_command_result_t process_uncached(ble_commands_t *commands,
         memcpy(credentials.password, frame->payload + 2u + ssid_len,
                password_len);
         const ble_command_result_t status = update_config(
-            commands, set_wifi_credentials, &credentials);
+            commands, frame->type, set_wifi_credentials, &credentials);
         if (status != BLE_COMMAND_OK) return status;
         return commands->ops.apply_wifi_credentials(commands->ctx) == 0
                    ? BLE_COMMAND_OK : BLE_COMMAND_STATE_ERROR;
+    }
+
+    case BLE_CMD_WIFI_SCAN_START: {
+        if (!payload_is_empty(frame)) return BLE_COMMAND_INVALID;
+        if (!commands->ops.start_wifi_scan) return BLE_COMMAND_NOT_SUPPORTED;
+        uint16_t id = 0;
+        const ble_command_result_t status = commands->ops.start_wifi_scan(&id);
+        if (status == BLE_COMMAND_OK) append_u16(reply, id);
+        return status;
+    }
+
+    case BLE_CMD_WIFI_SCAN_READ: {
+        if (frame->payload_len != 3) return BLE_COMMAND_INVALID;
+        if (!commands->ops.read_wifi_scan) return BLE_COMMAND_NOT_SUPPORTED;
+        const uint16_t id = (uint16_t)frame->payload[0] |
+                            ((uint16_t)frame->payload[1] << 8);
+        const uint8_t offset = frame->payload[2];
+        wifi_scan_page_t page = {0};
+        const ble_command_result_t status = commands->ops.read_wifi_scan(id, offset, &page);
+        if (status != BLE_COMMAND_OK) return status;
+        _Static_assert(4u + WIFI_SCAN_PAGE_SIZE * (3u + WIFI_SCAN_SSID_BYTES) <=
+                       BLE_COMMAND_RESPONSE_DATA_MAX, "Wi-Fi scan page must fit in a response");
+        reply->data[reply->length++] = (uint8_t)page.state;
+        reply->data[reply->length++] = page.total;
+        reply->data[reply->length++] = offset;
+        reply->data[reply->length++] = page.count;
+        for (uint8_t i = 0; i < page.count; i++) {
+            const wifi_scan_network_t *network = &page.networks[i];
+            reply->data[reply->length++] = network->length;
+            reply->data[reply->length++] = (uint8_t)network->rssi;
+            reply->data[reply->length++] = network->security;
+            memcpy(reply->data + reply->length, network->ssid, network->length);
+            reply->length += network->length;
+        }
+        return BLE_COMMAND_OK;
+    }
+
+    case BLE_CMD_SET_QWEATHER: {
+        if (!commands->ops.set_weather_credentials) return BLE_COMMAND_NOT_SUPPORTED;
+        weather_credentials_t credentials = {0};
+        if (frame->payload_len != 0) {
+            const size_t host_len = frame->payload[0];
+            if (host_len == 0 || host_len > WEATHER_HOST_MAX ||
+                frame->payload_len <= 1 + host_len ||
+                frame->payload_len - 1 - host_len > WEATHER_KEY_MAX ||
+                memchr(frame->payload + 1, '\0', frame->payload_len - 1)) return BLE_COMMAND_INVALID;
+            memcpy(credentials.host, frame->payload + 1, host_len);
+            memcpy(credentials.key, frame->payload + 1 + host_len, frame->payload_len - 1 - host_len);
+        }
+        if (!weather_credentials_valid(&credentials)) return BLE_COMMAND_INVALID;
+        return commands->ops.set_weather_credentials(commands->ctx, &credentials);
     }
 
     case BLE_CMD_WEATHER_REFRESH:
@@ -378,9 +475,15 @@ static ble_command_result_t process_uncached(ble_commands_t *commands,
             .crc32 = read_le32(frame->payload + 9),
         };
         if (begin.slot >= PHOTO_STORE_SLOT_COUNT ||
-            begin.total_len != PHOTO_STORE_BYTES) {
+            (begin.total_len != PHOTO_STORE_BYTES && begin.total_len != PHOTO_STORE_R39_BYTES &&
+             begin.total_len != PHOTO_STORE_NATIVE_BYTES)) {
             return BLE_COMMAND_INVALID;
         }
+#ifdef ESP_PLATFORM
+        if (begin.total_len == PHOTO_STORE_NATIVE_BYTES && !photo_store_native_available()) {
+            return BLE_COMMAND_NOT_SUPPORTED;
+        }
+#endif
         if (commands->upload.active) {
             const photo_store_upload_t *active = &commands->upload.state;
             if (active->photo_id != begin.photo_id || active->slot != begin.slot ||
@@ -425,7 +528,7 @@ static ble_command_result_t process_uncached(ble_commands_t *commands,
             return photo_status_to_command(status);
         }
         const ble_command_result_t config_status = update_config(
-            commands, set_photo_slot, &info.slot);
+            commands, frame->type, set_photo_slot, &info.slot);
         if (config_status != BLE_COMMAND_OK) return config_status;
         reply->data[reply->length++] = info.slot;
         append_u32(reply, info.photo_id);
@@ -445,7 +548,7 @@ static ble_command_result_t process_uncached(ble_commands_t *commands,
                                         plan, sizeof(plan)) != BLE_PROTO_OK) {
             return BLE_COMMAND_INVALID;
         }
-        return update_config(commands, set_today_plan, plan);
+        return update_config(commands, frame->type, set_today_plan, plan);
     }
 
     default:

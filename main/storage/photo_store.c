@@ -8,6 +8,7 @@
 #ifdef ESP_PLATFORM
 #include "esp_partition.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
 #endif
 
 #ifdef ESP_PLATFORM
@@ -115,6 +116,13 @@ photo_store_status_t photo_store_upload_mark_data(photo_store_upload_t *upload,
             upload->received_bytes++;
         }
     }
+    if (offset <= upload->next_offset) {
+        while (upload->next_offset < upload->total_len) {
+            const uint32_t next = upload->next_offset;
+            if (!(received[next >> 3] & (uint8_t)(1u << (next & 7u)))) break;
+            ++upload->next_offset;
+        }
+    }
     return PHOTO_STORE_OK;
 }
 
@@ -125,17 +133,7 @@ bool photo_store_upload_complete(const photo_store_upload_t *upload)
 
 uint32_t photo_store_upload_next_offset(const photo_store_upload_t *upload)
 {
-    if (!upload || !upload->active) return 0;
-#ifdef ESP_PLATFORM
-    const uint8_t *received = upload_bitmap((photo_store_upload_t *)upload);
-    if (!received) return 0;
-#else
-    const uint8_t *received = upload->received;
-#endif
-    for (uint32_t byte = 0; byte < upload->total_len; ++byte) {
-        if ((received[byte >> 3] & (uint8_t)(1u << (byte & 7u))) == 0) return byte;
-    }
-    return upload->total_len;
+    return upload && upload->active ? upload->next_offset : 0;
 }
 
 photo_store_status_t photo_store_upload_finish(photo_store_upload_t *upload,
@@ -158,6 +156,9 @@ photo_store_status_t photo_store_upload_finish(photo_store_upload_t *upload,
 
 #ifdef ESP_PLATFORM
 static const esp_partition_t *photo_partition;
+static const esp_partition_t *photo_extra;
+static portMUX_TYPE bank_lock = portMUX_INITIALIZER_UNLOCKED;
+static bool bank_pinned[PHOTO_STORE_SLOT_COUNT][PHOTO_STORE_BANK_COUNT];
 static photo_store_info_t committed[PHOTO_STORE_SLOT_COUNT];
 static photo_store_upload_t uploads[PHOTO_STORE_SLOT_COUNT];
 static uint8_t committed_bank[PHOTO_STORE_SLOT_COUNT];
@@ -178,12 +179,51 @@ typedef struct __attribute__((packed)) {
 
 static size_t bank_offset(uint8_t slot, uint8_t bank);
 
+bool photo_store_native_available(void)
+{
+    return photo_extra != NULL;
+}
+
+/* Keep the original bank stride and metadata address. The second half of
+ * a native frame uses the matching bank in the extra partition. */
+static esp_err_t read_bank(size_t bank, size_t offset, void *buffer, size_t len)
+{
+    if (offset < PHOTO_STORE_BYTES) {
+        const size_t room = PHOTO_STORE_BYTES - offset;
+        const size_t count = len < room ? len : room;
+        const esp_err_t err = esp_partition_read(photo_partition, bank + offset, buffer, count);
+        if (err != ESP_OK || count == len) return err;
+        offset += count;
+        buffer = (uint8_t *)buffer + count;
+        len -= count;
+    }
+    if (!photo_extra) return ESP_ERR_NOT_FOUND;
+    return esp_partition_read(photo_extra, bank + offset - PHOTO_STORE_BYTES, buffer, len);
+}
+
+static esp_err_t write_bank(size_t bank, size_t offset, const void *buffer, size_t len)
+{
+    if (offset < PHOTO_STORE_BYTES) {
+        const size_t room = PHOTO_STORE_BYTES - offset;
+        const size_t count = len < room ? len : room;
+        const esp_err_t err = esp_partition_write(photo_partition, bank + offset, buffer, count);
+        if (err != ESP_OK || count == len) return err;
+        offset += count;
+        buffer = (const uint8_t *)buffer + count;
+        len -= count;
+    }
+    if (!photo_extra) return ESP_ERR_NOT_FOUND;
+    return esp_partition_write(photo_extra, bank + offset - PHOTO_STORE_BYTES, buffer, len);
+}
+
 esp_err_t photo_store_init(void)
 {
     photo_partition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "photos");
     if (!photo_partition || photo_partition->size < PHOTO_STORE_PARTITION_SIZE) {
         return ESP_ERR_NOT_FOUND;
     }
+    photo_extra = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "photo_extra");
+    if (photo_extra && photo_extra->size < PHOTO_STORE_PARTITION_SIZE) photo_extra = NULL;
     memset(committed, 0, sizeof(committed));
     memset(uploads, 0, sizeof(uploads));
     memset(committed_bank, 0, sizeof(committed_bank));
@@ -191,10 +231,11 @@ esp_err_t photo_store_init(void)
     for (uint8_t slot = 0; slot < PHOTO_STORE_SLOT_COUNT; ++slot) {
         for (uint8_t bank = 0; bank < PHOTO_STORE_BANK_COUNT; ++bank) {
             photo_store_flash_meta_t meta;
-            if (esp_partition_read(photo_partition, bank_offset(slot, bank) + PHOTO_STORE_MAX_SIZE,
+            if (esp_partition_read(photo_partition, bank_offset(slot, bank) + PHOTO_STORE_BYTES,
                                    &meta, sizeof(meta)) != ESP_OK ||
                 meta.magic != PHOTO_STORE_META_MAGIC || meta.length == 0 ||
-                meta.length > PHOTO_STORE_MAX_SIZE ||
+                (meta.length > PHOTO_STORE_BYTES &&
+                 (meta.length != PHOTO_STORE_NATIVE_BYTES || !photo_extra)) ||
                 ble_proto_crc32((const uint8_t *)&meta, sizeof(meta) - sizeof(meta.header_crc32)) !=
                     meta.header_crc32) {
                 continue;
@@ -226,7 +267,7 @@ esp_err_t photo_store_get(uint8_t slot, photo_store_info_t *info,
     if (out_len) *out_len = info->valid ? info->length : 0;
     if (!info->valid) return ESP_ERR_NOT_FOUND;
     if (!buffer || capacity < info->length) return ESP_ERR_INVALID_SIZE;
-    return esp_partition_read(photo_partition, bank_offset(slot, committed_bank[slot]), buffer, info->length);
+    return read_bank(bank_offset(slot, committed_bank[slot]), 0, buffer, info->length);
 }
 
 esp_err_t photo_store_read(uint8_t slot, size_t offset, void *buffer, size_t len)
@@ -238,20 +279,70 @@ esp_err_t photo_store_read(uint8_t slot, size_t offset, void *buffer, size_t len
     if (!info->valid || offset > info->length || len > info->length - offset) {
         return ESP_ERR_INVALID_SIZE;
     }
-    return esp_partition_read(photo_partition,
-                              bank_offset(slot, committed_bank[slot]) + offset,
-                              buffer, len);
+    return read_bank(bank_offset(slot, committed_bank[slot]), offset, buffer, len);
+}
+
+esp_err_t photo_store_open_reader(uint8_t slot, photo_store_reader_t *reader)
+{
+    if (!photo_partition || slot >= PHOTO_STORE_SLOT_COUNT || !reader) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    portENTER_CRITICAL(&bank_lock);
+    const uint8_t bank = committed_bank[slot];
+    esp_err_t err = ESP_OK;
+    if (!committed[slot].valid || (committed[slot].length != PHOTO_STORE_BYTES &&
+                                  committed[slot].length != PHOTO_STORE_R39_BYTES &&
+                                  committed[slot].length != PHOTO_STORE_NATIVE_BYTES)) {
+        err = ESP_ERR_NOT_FOUND;
+    } else if (bank_pinned[slot][bank]) {
+        err = ESP_ERR_INVALID_STATE;
+    } else {
+        bank_pinned[slot][bank] = true;
+        *reader = (photo_store_reader_t){.slot = slot, .bank = bank, .open = true,
+                                          .length = committed[slot].length};
+    }
+    portEXIT_CRITICAL(&bank_lock);
+    return err;
+}
+
+esp_err_t photo_store_read_reader(const photo_store_reader_t *reader,
+                                 size_t offset, void *buffer, size_t len)
+{
+    if (!reader || !reader->open || !buffer || len == 0 ||
+        offset > reader->length || len > reader->length - offset) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return read_bank(bank_offset(reader->slot, reader->bank), offset, buffer, len);
+}
+
+void photo_store_close_reader(photo_store_reader_t *reader)
+{
+    if (!reader || !reader->open) return;
+    portENTER_CRITICAL(&bank_lock);
+    bank_pinned[reader->slot][reader->bank] = false;
+    portEXIT_CRITICAL(&bank_lock);
+    reader->open = false;
 }
 
 esp_err_t photo_store_begin(const photo_store_begin_t *begin)
 {
     if (!photo_partition || !begin || begin->slot >= PHOTO_STORE_SLOT_COUNT) return ESP_ERR_INVALID_ARG;
-    const photo_store_status_t status = photo_store_upload_begin(&uploads[begin->slot], begin);
-    if (status != PHOTO_STORE_OK) return ESP_ERR_INVALID_ARG;
+    if (begin->total_len > PHOTO_STORE_BYTES && !photo_extra) return ESP_ERR_NOT_SUPPORTED;
+    portENTER_CRITICAL(&bank_lock);
     const uint8_t temp_bank = (uint8_t)(committed_bank[begin->slot] ^ 1u);
-    const esp_err_t erase_err = esp_partition_erase_range(
-        photo_partition, bank_offset(begin->slot, temp_bank),
-        PHOTO_STORE_SLOT_STRIDE);
+    const bool pinned = bank_pinned[begin->slot][temp_bank];
+    portEXIT_CRITICAL(&bank_lock);
+    /* The upload worker is the only writer. A new reader pins only the active bank. */
+    if (pinned) return ESP_ERR_NOT_FINISHED;
+    const photo_store_status_t status = photo_store_upload_begin(&uploads[begin->slot], begin);
+    if (status != PHOTO_STORE_OK) {
+        return status == PHOTO_STORE_ERR_NO_SPACE ? ESP_ERR_NO_MEM : ESP_ERR_INVALID_ARG;
+    }
+    const size_t offset = bank_offset(begin->slot, temp_bank);
+    esp_err_t erase_err = esp_partition_erase_range(photo_partition, offset, PHOTO_STORE_SLOT_STRIDE);
+    if (erase_err == ESP_OK && begin->total_len > PHOTO_STORE_BYTES) {
+        erase_err = esp_partition_erase_range(photo_extra, offset, PHOTO_STORE_SLOT_STRIDE);
+    }
     if (erase_err != ESP_OK) photo_store_upload_reset(&uploads[begin->slot]);
     return erase_err;
 }
@@ -262,11 +353,16 @@ esp_err_t photo_store_write(uint8_t slot, uint32_t offset, const void *data, siz
     if (!uploads[slot].active || len == 0 || offset >= uploads[slot].total_len ||
         len > uploads[slot].total_len - offset) return ESP_ERR_INVALID_SIZE;
     const uint8_t temp_bank = (uint8_t)(committed_bank[slot] ^ 1u);
-    esp_err_t err = esp_partition_write(photo_partition, bank_offset(slot, temp_bank) + offset, data, len);
+    esp_err_t err = write_bank(bank_offset(slot, temp_bank), offset, data, len);
     if (err == ESP_OK && photo_store_upload_mark_data(&uploads[slot], offset, len) != PHOTO_STORE_OK) {
         return ESP_ERR_INVALID_STATE;
     }
     return err;
+}
+
+uint32_t photo_store_next_offset(uint8_t slot)
+{
+    return slot < PHOTO_STORE_SLOT_COUNT ? photo_store_upload_next_offset(&uploads[slot]) : 0;
 }
 
 esp_err_t photo_store_end(const photo_store_begin_t *begin, uint32_t actual_crc32)
@@ -282,8 +378,7 @@ esp_err_t photo_store_end(const photo_store_begin_t *begin, uint32_t actual_crc3
     size_t offset = 0;
     while (remaining) {
         const size_t take = remaining < sizeof(crc_read_buf) ? remaining : sizeof(crc_read_buf);
-        esp_err_t err = esp_partition_read(photo_partition, bank_offset(begin->slot, temp_bank) + offset,
-                                            crc_read_buf, take);
+        esp_err_t err = read_bank(bank_offset(begin->slot, temp_bank), offset, crc_read_buf, take);
         if (err != ESP_OK) return err;
         for (size_t i = 0; i < take; ++i) {
             crc ^= crc_read_buf[i];
@@ -305,12 +400,14 @@ esp_err_t photo_store_end(const photo_store_begin_t *begin, uint32_t actual_crc3
     meta.header_crc32 = ble_proto_crc32((const uint8_t *)&meta,
                                         sizeof(meta) - sizeof(meta.header_crc32));
     esp_err_t meta_err = esp_partition_write(photo_partition,
-                                             bank_offset(begin->slot, temp_bank) + PHOTO_STORE_MAX_SIZE,
+                                             bank_offset(begin->slot, temp_bank) + PHOTO_STORE_BYTES,
                                              &meta, sizeof(meta));
     if (meta_err != ESP_OK) return meta_err;
+    portENTER_CRITICAL(&bank_lock);
     committed_generation[begin->slot] = meta.generation;
     committed_bank[begin->slot] = temp_bank;
     committed[begin->slot] = info;
+    portEXIT_CRITICAL(&bank_lock);
     return ESP_OK;
 }
 

@@ -20,8 +20,8 @@ extern "C" {
 typedef enum {
     NVS_STORE_MODE_CALENDAR = 0,
     NVS_STORE_MODE_PHOTO = 1,
-    NVS_STORE_MODE_CALENDAR_PHOTO = 2,
-    NVS_STORE_MODE_STATUS = 3,
+    NVS_STORE_MODE_CALENDAR_CLOCK = 2,
+    NVS_STORE_MODE_CLOCK = 3,
 } nvs_store_home_mode_t;
 
 typedef struct {
@@ -38,7 +38,19 @@ typedef struct {
     uint64_t weather_cache_unix;
     uint8_t wifi_tx_power_qdbm;
     uint8_t ble_tx_power_level;
+    uint8_t experimental_color_gray;
+    uint8_t fast_calendar_clock;
+    uint8_t clock_enabled;
+    uint8_t clock_seconds;
+    uint8_t fast_clock_page;
 } nvs_store_config_t;
+
+/* The dedicated clock is always visible. Calendar clock has its own settings. */
+static inline bool nvs_store_shows_clock(const nvs_store_config_t *config)
+{
+    return config->home_mode == NVS_STORE_MODE_CLOCK ||
+           (config->home_mode == NVS_STORE_MODE_CALENDAR_CLOCK && config->clock_enabled);
+}
 
 void nvs_store_config_defaults(nvs_store_config_t *config);
 /* Returns false for malformed values; does not modify the input. */
@@ -48,9 +60,14 @@ bool nvs_store_config_normalize(nvs_store_config_t *config);
 
 #ifdef ESP_PLATFORM
 #include "esp_err.h"
+#include "weather_client.h"
 esp_err_t nvs_store_init(void);
 esp_err_t nvs_store_load(nvs_store_config_t *config);
 esp_err_t nvs_store_save(const nvs_store_config_t *config);
+esp_err_t nvs_store_load_time(uint64_t *unix_time);
+esp_err_t nvs_store_save_time(uint64_t unix_time);
+esp_err_t nvs_store_load_weather(weather_credentials_t *credentials);
+esp_err_t nvs_store_save_weather(const weather_credentials_t *credentials);
 esp_err_t nvs_store_erase(void);
 #else
 /* Host builds can use the pure config helpers without ESP-IDF. */

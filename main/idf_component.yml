@@ -1,3 +1,4 @@
 dependencies:
   idf: ">=6.0"
   h2zero/esp-nimble-cpp: "*"
+  espressif/cjson: "^1.7.19"

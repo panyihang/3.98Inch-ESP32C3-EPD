@@ -1,3 +1,5 @@
 .worktrees/
 __pycache__/
 build/
+/managed_components/espressif__cjson/
+/sdkconfig.old

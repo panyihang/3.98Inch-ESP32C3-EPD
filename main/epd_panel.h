@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <inttypes.h>
+#include "display/rotation.h"
 
 #include "epd_config.h"
 #include "esp_err.h"
@@ -155,8 +156,11 @@ esp_err_t epd_fb_alloc(void);
 
 /* 条带生命周期：渲染器对每个 16 行条带调用 begin -> 绘制 -> flush。 */
 typedef esp_err_t (*epd_strip_render_fn)(void *ctx, int y0);
+typedef esp_err_t (*epd_bw_region_row_fn)(void *ctx, int native_y, uint8_t *actions);
 void epd_strip_begin(int y0);
 bool epd_strip_active(void);
+/* Packed native rows for the current callback, each EPD_BYTES_PER_LINE bytes. */
+uint8_t *epd_strip_pixels(void);
 void epd_strip_copy(const uint8_t *src, size_t src_stride, int rows);
 esp_err_t epd_write_strips(epd_strip_render_fn render, void *ctx);
 
@@ -185,6 +189,17 @@ esp_err_t epd_wait_busy(uint32_t timeout_ms);
 
 /* Refresh the panel from the current framebuffer, end to end. */
 esp_err_t epd_display(epd_strip_render_fn render, void *ctx);
+/* Checked between complete SPI transfers and before starting a waveform.
+ * A superseded frame powers down and returns ESP_ERR_NOT_FINISHED. */
+typedef bool (*epd_cancel_fn)(void);
+esp_err_t epd_display_cancelable(epd_strip_render_fn render, void *ctx,
+                                 epd_cancel_fn cancel);
+/* Two repeated R27 profile-27 acquisitions within a byte-aligned partial window. */
+esp_err_t epd_partial_bw_update(const display_rect_t *visible_rect,
+                                epd_bw_region_row_fn render_row, void *ctx);
+/* Calls render with -1 for factory colours, otherwise with a recipe mask ID. */
+typedef esp_err_t (*epd_color_strip_fn)(void *ctx, int y, int recipe);
+esp_err_t epd_display_r39(epd_color_strip_fn render, void *ctx, epd_cancel_fn cancel);
 
 const epd_diag_t *epd_diag(void);
 const char *epd_stage_name(epd_stage_t stage);

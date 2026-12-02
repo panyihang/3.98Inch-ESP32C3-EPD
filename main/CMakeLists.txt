@@ -5,6 +5,7 @@ idf_component_register(
         "test_patterns.c"
         "app/refresh_policy.c"
         "display/rotation.c"
+        "display/clock_waveform.c"
         "ble/ble_protocol.c"
         "ble/ble_commands.c"
         "storage/nvs_store.c"
@@ -13,6 +14,7 @@ idf_component_register(
         "app/app_state.c"
         "app/refresh_queue.c"
         "net/wifi_manager.c"
+        "net/wifi_scan.c"
         "net/wifi_provisioning.c"
         "net/ntp_manager.c"
         "net/weather_client.c"
@@ -31,7 +33,7 @@ idf_component_register(
         "storage"
         "net"
         "ui"
-    REQUIRES nvs_flash esp_wifi esp_event esp_netif esp_http_client esp-tls bt
+    REQUIRES nvs_flash esp_wifi esp_event esp_netif esp_http_client esp-tls esp_rom bt
         esp_driver_uart esp_driver_gpio esp_driver_spi spi_flash
         esp_driver_usb_serial_jtag h2zero__esp-nimble-cpp
 )

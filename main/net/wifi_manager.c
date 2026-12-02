@@ -4,8 +4,13 @@
 
 #ifdef ESP_PLATFORM
 #include "sdkconfig.h"
+#include "esp_log.h"
 #include "esp_wifi.h"
 #endif
+
+#define CONNECT_TIMEOUT_MS 25000u
+#define DISCONNECT_TIMEOUT_MS 2000u
+#define RETRY_INTERVAL_MS 30000u
 
 bool wifi_manager_has_credentials(const nvs_store_config_t *config)
 {
@@ -44,42 +49,100 @@ int8_t wifi_manager_effective_tx_power_qdbm(void)
 #endif
 }
 
-void wifi_manager_init(wifi_manager_t *manager,
-                       const nvs_store_config_t *config)
+void wifi_manager_credentials_changed(wifi_manager_t *manager)
 {
-    if (!manager) return;
-    memset(manager, 0, sizeof(*manager));
+    manager->config_pending = true;
+    manager->failures = 0;
+    if (manager->state != WIFI_MANAGER_DISCONNECTING) manager->action_at_ms = 0;
+}
+
+static void schedule_retry(wifi_manager_t *manager, uint64_t now_ms)
+{
     manager->state = WIFI_MANAGER_DISCONNECTED;
-    manager->applied_tx_power_qdbm = wifi_manager_effective_tx_power_qdbm();
-    manager->credentials_present = wifi_manager_has_credentials(config);
+    const uint32_t delay = manager->failures == 0 ? 2000u :
+                           manager->failures == 1 ? 5000u : RETRY_INTERVAL_MS;
+    if (manager->failures < 2) ++manager->failures;
+    manager->action_at_ms = now_ms + delay;
 }
 
-wifi_manager_state_t wifi_manager_state(const wifi_manager_t *manager)
+void wifi_manager_disconnected(wifi_manager_t *manager, uint64_t now_ms)
 {
-    return manager ? manager->state : WIFI_MANAGER_DISCONNECTED;
-}
-
-int wifi_manager_start(wifi_manager_t *manager,
-                       const nvs_store_config_t *config)
-{
-    if (!manager || !wifi_manager_has_credentials(config)) return -1;
-    manager->credentials_present = true;
-    manager->state = WIFI_MANAGER_CONNECTING;
-#ifdef ESP_PLATFORM
-    wifi_config_t sta = {0};
-    memcpy(sta.sta.ssid, config->wifi_ssid,
-           strnlen(config->wifi_ssid, sizeof(sta.sta.ssid)));
-    memcpy(sta.sta.password, config->wifi_password,
-           strnlen(config->wifi_password, sizeof(sta.sta.password)));
-    esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);
-    if (err == ESP_OK) err = esp_wifi_set_config(WIFI_IF_STA, &sta);
-    if (err == ESP_OK) err = esp_wifi_start();
-    if (err == ESP_OK) err = esp_wifi_connect();
-    if (err != ESP_OK) {
+    if (manager->state == WIFI_MANAGER_DISCONNECTED) return;
+    if (manager->config_pending) {
         manager->state = WIFI_MANAGER_DISCONNECTED;
-        return (int)err;
+        manager->action_at_ms = now_ms;
+    } else {
+        schedule_retry(manager, now_ms);
     }
-    (void)wifi_manager_apply_tx_limit();
+}
+
+bool wifi_manager_got_ip(wifi_manager_t *manager)
+{
+    if (manager->config_pending ||
+        (manager->state != WIFI_MANAGER_CONNECTING && manager->state != WIFI_MANAGER_CONNECTED)) {
+        return false;
+    }
+    manager->state = WIFI_MANAGER_CONNECTED;
+    manager->failures = 0;
+    return true;
+}
+
+void wifi_manager_lost_ip(wifi_manager_t *manager, uint64_t now_ms)
+{
+    if (manager->state == WIFI_MANAGER_CONNECTED) {
+        manager->state = WIFI_MANAGER_CONNECTING;
+        manager->action_at_ms = now_ms + CONNECT_TIMEOUT_MS;
+    }
+}
+
+static void disconnect(wifi_manager_t *manager, uint64_t now_ms)
+{
+    manager->state = WIFI_MANAGER_DISCONNECTING;
+    manager->action_at_ms = now_ms + DISCONNECT_TIMEOUT_MS;
+#ifdef ESP_PLATFORM
+    (void)esp_wifi_disconnect();
 #endif
-    return 0;
+}
+
+void wifi_manager_poll(wifi_manager_t *manager, const nvs_store_config_t *config,
+                       uint64_t now_ms, bool scan_active)
+{
+    if (scan_active || now_ms < manager->action_at_ms) return;
+    if (manager->state == WIFI_MANAGER_DISCONNECTING) {
+        wifi_manager_disconnected(manager, now_ms);
+    }
+    if (now_ms < manager->action_at_ms) return;
+    if (manager->state == WIFI_MANAGER_CONNECTED && !manager->config_pending) return;
+    if (manager->state != WIFI_MANAGER_DISCONNECTED) {
+        disconnect(manager, now_ms);
+        return;
+    }
+
+    if (manager->config_pending) {
+#ifdef ESP_PLATFORM
+        wifi_config_t sta = {0};
+        memcpy(sta.sta.ssid, config->wifi_ssid, strnlen(config->wifi_ssid, sizeof(sta.sta.ssid)));
+        memcpy(sta.sta.password, config->wifi_password,
+               strnlen(config->wifi_password, sizeof(sta.sta.password)));
+        const esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &sta);
+        if (err != ESP_OK) {
+            schedule_retry(manager, now_ms);
+            ESP_LOGW("wifi_manager", "STA config failed: %s", esp_err_to_name(err));
+            return;
+        }
+#endif
+        manager->config_pending = false;
+    }
+    if (!wifi_manager_has_credentials(config)) return;
+#ifdef ESP_PLATFORM
+    const esp_err_t err = esp_wifi_connect();
+    if (err != ESP_OK) {
+        schedule_retry(manager, now_ms);
+        ESP_LOGW("wifi_manager", "connect request failed: %s", esp_err_to_name(err));
+        return;
+    }
+    ESP_LOGI("wifi_manager", "STA connection attempt");
+#endif
+    manager->state = WIFI_MANAGER_CONNECTING;
+    manager->action_at_ms = now_ms + CONNECT_TIMEOUT_MS;
 }

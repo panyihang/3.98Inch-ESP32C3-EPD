@@ -12,8 +12,9 @@
 static int map_point(const manual_canvas_t *canvas, int32_t x, int32_t y,
                      display_point_t *native)
 {
-    if (!canvas || !native || x < 0 || y < 0 || x >= canvas->width ||
-        y >= canvas->height) {
+    if (!canvas || !native || x < canvas->clip.x || y < canvas->clip.y ||
+        x >= canvas->clip.x + canvas->clip.width ||
+        y >= canvas->clip.y + canvas->clip.height) {
         return 0;
     }
     return display_rotation_map_point(canvas->rotation, DISPLAY_EPD_WIDTH,
@@ -28,11 +29,42 @@ int manual_canvas_init(manual_canvas_t *canvas, display_rotation_t rotation)
     }
     display_rotation_dimensions(rotation, DISPLAY_EPD_WIDTH, DISPLAY_EPD_HEIGHT,
                                 &canvas->width, &canvas->height);
-#ifdef ESP_PLATFORM
-    /* 条带缓冲为静态数组，恒可用；无需检查 epd_fb_raw。 */
-#endif
     canvas->rotation = rotation;
+    canvas->clip = (display_rect_t){0, 0, canvas->width, canvas->height};
     return canvas->width > 0 && canvas->height > 0;
+}
+
+void manual_canvas_clip_rows(manual_canvas_t *canvas, int32_t y0, int32_t rows)
+{
+    if (rows > DISPLAY_EPD_HEIGHT - y0) rows = DISPLAY_EPD_HEIGHT - y0;
+    display_point_t a, b;
+    if (rows <= 0 || !display_rotation_unmap_point(canvas->rotation,
+            DISPLAY_EPD_WIDTH, DISPLAY_EPD_HEIGHT, 0, y0, &a) ||
+        !display_rotation_unmap_point(canvas->rotation,
+            DISPLAY_EPD_WIDTH, DISPLAY_EPD_HEIGHT, DISPLAY_EPD_WIDTH - 1,
+            y0 + rows - 1, &b)) {
+        canvas->clip = (display_rect_t){0};
+        return;
+    }
+    canvas->clip = (display_rect_t){
+        .x = a.x < b.x ? a.x : b.x,
+        .y = a.y < b.y ? a.y : b.y,
+        .width = (a.x < b.x ? b.x - a.x : a.x - b.x) + 1,
+        .height = (a.y < b.y ? b.y - a.y : a.y - b.y) + 1,
+    };
+}
+
+void manual_canvas_clip_rect(manual_canvas_t *canvas, int32_t x, int32_t y,
+                             int32_t width, int32_t height)
+{
+    const int32_t right = canvas->clip.x + canvas->clip.width;
+    const int32_t bottom = canvas->clip.y + canvas->clip.height;
+    const int32_t left = x > canvas->clip.x ? x : canvas->clip.x;
+    const int32_t top = y > canvas->clip.y ? y : canvas->clip.y;
+    const int32_t end_x = x + width < right ? x + width : right;
+    const int32_t end_y = y + height < bottom ? y + height : bottom;
+    canvas->clip = (display_rect_t){left, top, end_x > left ? end_x - left : 0,
+                                   end_y > top ? end_y - top : 0};
 }
 
 void manual_canvas_clear(const manual_canvas_t *canvas, uint8_t color)
@@ -103,16 +135,18 @@ void manual_canvas_rect_fill(const manual_canvas_t *canvas, int32_t x,
     if (!canvas || width <= 0 || height <= 0) return;
     /* Clip before entering the per-pixel path; this also prevents integer
      * overflow from a malformed status rectangle. */
-    if (x < 0) {
-        width += x;
-        x = 0;
+    if (x < canvas->clip.x) {
+        width -= canvas->clip.x - x;
+        x = canvas->clip.x;
     }
-    if (y < 0) {
-        height += y;
-        y = 0;
+    if (y < canvas->clip.y) {
+        height -= canvas->clip.y - y;
+        y = canvas->clip.y;
     }
-    if (x + width > canvas->width) width = canvas->width - x;
-    if (y + height > canvas->height) height = canvas->height - y;
+    const int32_t right = canvas->clip.x + canvas->clip.width;
+    const int32_t bottom = canvas->clip.y + canvas->clip.height;
+    if (width > right - x) width = right - x;
+    if (height > bottom - y) height = bottom - y;
     if (width <= 0 || height <= 0) return;
     for (int32_t row = 0; row < height; ++row) {
         for (int32_t col = 0; col < width; ++col) {
@@ -156,6 +190,10 @@ static void draw_bitmap(const manual_canvas_t *canvas, int32_t x, int32_t y,
                         int row_bytes, uint8_t color, int scale)
 {
     if (!canvas || !rows || scale < 1) return;
+    if (x >= canvas->clip.x + canvas->clip.width || x + width * scale <= canvas->clip.x ||
+        y >= canvas->clip.y + canvas->clip.height || y + height * scale <= canvas->clip.y) {
+        return;
+    }
     for (int row = 0; row < height; ++row) {
         for (int col = 0; col < width; ++col) {
             const uint8_t value = rows[row * row_bytes + (col >> 3)];
@@ -206,9 +244,16 @@ static void draw_bitmap_resampled(const manual_canvas_t *canvas, int32_t x,
                                   int output_width, int output_height,
                                   uint8_t color)
 {
-    for (int out_y = 0; out_y < output_height; ++out_y) {
+    const int from_x = canvas->clip.x > x ? canvas->clip.x - x : 0;
+    const int from_y = canvas->clip.y > y ? canvas->clip.y - y : 0;
+    const int clip_right = canvas->clip.x + canvas->clip.width - x;
+    const int clip_bottom = canvas->clip.y + canvas->clip.height - y;
+    const int to_x = clip_right < output_width ? clip_right : output_width;
+    const int to_y = clip_bottom < output_height ? clip_bottom : output_height;
+    if (from_x >= to_x || from_y >= to_y) return;
+    for (int out_y = from_y; out_y < to_y; ++out_y) {
         const int source_y = out_y * height / output_height;
-        for (int out_x = 0; out_x < output_width; ++out_x) {
+        for (int out_x = from_x; out_x < to_x; ++out_x) {
             const int source_x = out_x * width / output_width;
             if (bitmap_pixel(source, source_row_bytes, source_x, source_y)) {
                 manual_canvas_pixel(canvas, x + out_x, y + out_y, color);
@@ -302,22 +347,33 @@ void manual_canvas_text_medium(const manual_canvas_t *canvas, int32_t x,
     }
 }
 
-void manual_canvas_date_digits(const manual_canvas_t *canvas, int32_t x,
-                               int32_t y, const char *text, uint8_t color)
+int manual_canvas_digit_advance(int height)
 {
-    if (!canvas || !text) return;
-    int32_t cursor_x = x;
+    return height * MANUAL_DATE_DIGIT_WIDTH / MANUAL_DATE_DIGIT_HEIGHT + height / 14;
+}
+
+int32_t manual_canvas_number(const manual_canvas_t *canvas, int32_t x,
+                             int32_t y, const char *text, int height, uint8_t color)
+{
+    if (!canvas || !text || height < 12) return x;
+    const int advance = manual_canvas_digit_advance(height);
+    const int thickness = height / 14;
+    const int width = advance - thickness;
     for (const char *p = text; *p; ++p) {
-        if (*p < '0' || *p > '9') {
-            cursor_x += MANUAL_DATE_DIGIT_WIDTH / 3;
-            continue;
+        if (*p >= '0' && *p <= '9') {
+            draw_bitmap_resampled(canvas, x, y, manual_font_date_digit_rows((uint8_t)(*p - '0')),
+                                   MANUAL_DATE_DIGIT_WIDTH, MANUAL_DATE_DIGIT_HEIGHT, 6,
+                                   width, height, color);
+            x += advance;
+        } else if (*p == '-') {
+            manual_canvas_rect_fill(canvas, x, y + height / 2, width / 2, thickness, color);
+            x += width * 2 / 3;
+        } else if (*p == '.') {
+            manual_canvas_rect_fill(canvas, x, y + height - thickness, thickness, thickness, color);
+            x += thickness * 3;
         }
-        draw_bitmap(canvas, cursor_x, y,
-                    manual_font_date_digit_rows((uint8_t)(*p - '0')),
-                    MANUAL_DATE_DIGIT_WIDTH, MANUAL_DATE_DIGIT_HEIGHT, 6,
-                    color, 1);
-        cursor_x += MANUAL_DATE_DIGIT_WIDTH + 4;
     }
+    return x;
 }
 
 void manual_canvas_text(const manual_canvas_t *canvas, int32_t x, int32_t y,
@@ -326,51 +382,136 @@ void manual_canvas_text(const manual_canvas_t *canvas, int32_t x, int32_t y,
     manual_canvas_text_utf8(canvas, x, y, text, color, scale);
 }
 
-void manual_canvas_weather_icon(const manual_canvas_t *canvas, int32_t x,
-                                int32_t y, uint8_t kind, uint8_t color,
-                                int scale)
+static void icon_disc(const manual_canvas_t *canvas, int x, int y, int radius, uint8_t ink)
 {
-    if (!canvas || scale < 1) return;
-    const int s = scale;
-    if (kind == 2u || kind == 3u) { /* cloud / rain */
-        manual_canvas_rect_fill(canvas, x + 5 * s, y + 9 * s, 14 * s, 7 * s,
-                                color);
-        manual_canvas_rect_fill(canvas, x + 9 * s, y + 5 * s, 8 * s, 8 * s,
-                                color);
-        manual_canvas_rect(canvas, x + 4 * s, y + 8 * s, 17 * s, 9 * s,
-                           color);
-        if (kind == 3u) {
-            manual_canvas_line(canvas, x + 8 * s, y + 19 * s, x + 6 * s,
-                               y + 23 * s, color);
-            manual_canvas_line(canvas, x + 14 * s, y + 19 * s, x + 12 * s,
-                               y + 23 * s, color);
-            manual_canvas_line(canvas, x + 20 * s, y + 19 * s, x + 18 * s,
-                               y + 23 * s, color);
+    int half_width = radius;
+    for (int row = 0; row <= radius; ++row) {
+        while (half_width * half_width + row * row > radius * radius) --half_width;
+        manual_canvas_rect_fill(canvas, x - half_width, y + row, half_width * 2 + 1, 1, ink);
+        if (row != 0) {
+            manual_canvas_rect_fill(canvas, x - half_width, y - row, half_width * 2 + 1, 1, ink);
         }
-        return;
     }
-    if (kind == 4u) { /* snow */
-        manual_canvas_line(canvas, x + 12 * s, y + 3 * s, x + 12 * s,
-                           y + 21 * s, color);
-        manual_canvas_line(canvas, x + 3 * s, y + 12 * s, x + 21 * s,
-                           y + 12 * s, color);
-        manual_canvas_line(canvas, x + 5 * s, y + 5 * s, x + 19 * s,
-                           y + 19 * s, color);
-        manual_canvas_line(canvas, x + 19 * s, y + 5 * s, x + 5 * s,
-                           y + 19 * s, color);
-        return;
+}
+
+static void icon_stroke(const manual_canvas_t *canvas, int x0, int y0, int x1, int y1, uint8_t ink)
+{
+    manual_canvas_line(canvas, x0, y0, x1, y1, ink);
+    manual_canvas_line(canvas, x0 + 1, y0, x1 + 1, y1, ink);
+}
+
+static void icon_sun(const manual_canvas_t *canvas, int x, int y, int radius)
+{
+    static const int8_t rays[][2] = {
+        {0, -4}, {3, -3}, {4, 0}, {3, 3}, {0, 4}, {-3, 3}, {-4, 0}, {-3, -3},
+    };
+    for (size_t n = 0; n < sizeof(rays) / sizeof(rays[0]); ++n) {
+        const int dx = rays[n][0], dy = rays[n][1];
+        const int inner = radius + 4;
+        const int outer = radius + 10;
+        icon_stroke(canvas, x + dx * inner / 4, y + dy * inner / 4,
+                    x + dx * outer / 4, y + dy * outer / 4, MANUAL_COLOR_RED);
     }
-    /* Sun / clear sky: a filled core with eight short rays. */
-    manual_canvas_rect_fill(canvas, x + 8 * s, y + 8 * s, 9 * s, 9 * s,
-                            color);
-    manual_canvas_line(canvas, x + 12 * s, y + 1 * s, x + 12 * s, y + 7 * s,
-                       color);
-    manual_canvas_line(canvas, x + 12 * s, y + 18 * s, x + 12 * s, y + 23 * s,
-                       color);
-    manual_canvas_line(canvas, x + 1 * s, y + 12 * s, x + 7 * s, y + 12 * s,
-                       color);
-    manual_canvas_line(canvas, x + 18 * s, y + 12 * s, x + 23 * s, y + 12 * s,
-                       color);
+    icon_disc(canvas, x, y, radius, MANUAL_COLOR_BLACK);
+    icon_disc(canvas, x, y, radius - 2, MANUAL_COLOR_YELLOW);
+    manual_canvas_line(canvas, x - radius / 3, y - radius / 2,
+                      x + radius / 4, y - radius / 2, MANUAL_COLOR_WHITE);
+    manual_canvas_pixel(canvas, x - radius / 2, y - radius / 3, MANUAL_COLOR_WHITE);
+}
+
+static void icon_cloud(const manual_canvas_t *canvas, int x, int y)
+{
+    /* Draw all silhouette pieces first, then inset each piece in white. */
+    for (int inset = 0; inset <= 2; inset += 2) {
+        const uint8_t ink = inset == 0 ? MANUAL_COLOR_BLACK : MANUAL_COLOR_WHITE;
+        icon_disc(canvas, x + 13, y + 21, 11 - inset, ink);
+        icon_disc(canvas, x + 27, y + 14, 14 - inset, ink);
+        icon_disc(canvas, x + 43, y + 21, 11 - inset, ink);
+        manual_canvas_rect_fill(canvas, x + 13, y + 19, 31, 13 - inset, ink);
+    }
+    manual_canvas_rect_fill(canvas, x + 21, y + 27, 22, 2, MANUAL_COLOR_YELLOW);
+    manual_canvas_rect_fill(canvas, x + 42, y + 25, 5, 2, MANUAL_COLOR_YELLOW);
+}
+
+static void icon_snowflake(const manual_canvas_t *canvas, int x, int y, uint8_t ink)
+{
+    manual_canvas_line(canvas, x - 4, y, x + 4, y, ink);
+    manual_canvas_line(canvas, x - 2, y - 4, x + 2, y + 4, ink);
+    manual_canvas_line(canvas, x - 2, y + 4, x + 2, y - 4, ink);
+    manual_canvas_pixel(canvas, x, y, MANUAL_COLOR_YELLOW);
+}
+
+void manual_canvas_weather_icon(const manual_canvas_t *canvas, int32_t x,
+                                int32_t y, weather_condition_t condition)
+{
+    manual_canvas_t icon = *canvas;
+    manual_canvas_clip_rect(&icon, x, y, 64, 64);
+    if (icon.clip.width == 0 || icon.clip.height == 0) return;
+
+    switch (condition) {
+    case WEATHER_CLEAR:
+        icon_sun(&icon, x + 31, y + 31, 17);
+        break;
+    case WEATHER_PARTLY_CLOUDY:
+        icon_sun(&icon, x + 24, y + 23, 12);
+        icon_cloud(&icon, x + 9, y + 21);
+        break;
+    case WEATHER_OVERCAST:
+        icon_cloud(&icon, x + 8, y + 12);
+        icon_cloud(&icon, x + 3, y + 22);
+        break;
+    case WEATHER_RAIN:
+        icon_cloud(&icon, x + 4, y + 7);
+        for (int drop = 0; drop < 4; ++drop) {
+            const int dx = x + 17 + 11 * drop;
+            const int dy = y + 43 + (drop & 1) * 3;
+            icon_stroke(&icon, dx, dy, dx - 4, dy + 8,
+                        (drop & 1) ? MANUAL_COLOR_BLACK : MANUAL_COLOR_RED);
+            manual_canvas_pixel(&icon, dx - 3, dy + 10, MANUAL_COLOR_YELLOW);
+        }
+        break;
+    case WEATHER_THUNDER:
+        icon_cloud(&icon, x + 4, y + 6);
+        /* Fill the lightning bolt by scanline and give it a red outline. */
+        for (int row = 0; row < 23; ++row) {
+            const int left = row < 11 ? 32 - row / 2 : 32 - (row - 11) / 3;
+            const int right = row < 9 ? 39 - row / 3 :
+                row < 11 ? 44 : 44 - (row - 11) * 3 / 2;
+            const int width = right - left + 1;
+            if (width <= 0) break;
+            manual_canvas_rect_fill(&icon, x + left, y + 37 + row, width, 1, MANUAL_COLOR_RED);
+            if (row > 0 && width > 3) {
+                manual_canvas_rect_fill(&icon, x + left + 1, y + 37 + row,
+                                        width - 2, 1, MANUAL_COLOR_YELLOW);
+            }
+        }
+        icon_stroke(&icon, x + 19, y + 43, x + 15, y + 50, MANUAL_COLOR_BLACK);
+        icon_stroke(&icon, x + 53, y + 43, x + 49, y + 50, MANUAL_COLOR_BLACK);
+        break;
+    case WEATHER_SNOW:
+        icon_cloud(&icon, x + 4, y + 6);
+        icon_snowflake(&icon, x + 18, y + 47, MANUAL_COLOR_BLACK);
+        icon_snowflake(&icon, x + 33, y + 54, MANUAL_COLOR_RED);
+        icon_snowflake(&icon, x + 49, y + 46, MANUAL_COLOR_BLACK);
+        break;
+    case WEATHER_HAZE:
+        icon_sun(&icon, x + 37, y + 24, 12);
+        for (int layer = 0; layer < 3; ++layer) {
+            const int left = x + 6 + 5 * layer;
+            const int top = y + 37 + 7 * layer;
+            manual_canvas_rect_fill(&icon, left - 1, top - 1, 47, 5, MANUAL_COLOR_WHITE);
+            manual_canvas_rect_fill(&icon, left, top, 33 - 2 * layer, 2, MANUAL_COLOR_BLACK);
+            manual_canvas_rect_fill(&icon, left + 36 - 2 * layer, top, 8, 2,
+                                    layer == 1 ? MANUAL_COLOR_RED : MANUAL_COLOR_YELLOW);
+        }
+        break;
+    default:
+        icon_cloud(&icon, x + 4, y + 11);
+        for (int dot = 0; dot < 3; ++dot) {
+            icon_disc(&icon, x + 23 + 9 * dot, y + 49, 2, MANUAL_COLOR_BLACK);
+        }
+        break;
+    }
 }
 
 void manual_canvas_wifi_icon(const manual_canvas_t *canvas, int32_t x,

@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">墨屏相册</string>
+    <style name="EpdTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:windowBackground">#F5F1E8</item>
+        <item name="android:colorAccent">#A13B29</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+</resources>

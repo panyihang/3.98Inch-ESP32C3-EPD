@@ -31,7 +31,14 @@ typedef enum {
     BLE_CMD_PHOTO_END,
     BLE_CMD_PHOTO_ABORT,
     BLE_CMD_SET_TODAY_PLAN = 14,
+    BLE_CMD_WIFI_SCAN_START,
+    BLE_CMD_WIFI_SCAN_READ,
+    BLE_CMD_SET_QWEATHER = 0x12,
 } ble_command_type_t;
+
+/* Optional experimental controls are deliberately kept outside stable BLE v1. */
+#define BLE_CMD_SET_DISPLAY_EXPERIMENTS 0x13u
+#define BLE_CMD_SET_CLOCK_PAGE_REFRESH 0x14u
 
 /* Notify response type is request type | BLE_PROTO_RESPONSE_BIT. */
 #define BLE_PROTO_RESPONSE_BIT 0x80u
